@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 os.environ.setdefault("UPSTREAM_MODE", "sglang")
 
 from anyharness.adapters import common as C  # noqa: E402
-from anyharness.adapters.anthropic import AnthropicAdapter  # noqa: E402
+from anyharness.adapters import AnthropicAdapter  # noqa: E402
 
 # one real capture: 16 sampled tokens with 16 matching logprobs
 LIVE_TOKENS = [198, 71093, 12305, 198, 2, 257, 653, 257, 653, 257, 653, 257, 653, 257, 653, 257]

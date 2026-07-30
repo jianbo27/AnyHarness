@@ -25,7 +25,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from anyharness.adapters import common as C  # noqa: E402
-from anyharness.adapters.anthropic import AnthropicAdapter  # noqa: E402
+from anyharness.adapters import AnthropicAdapter  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
 
 ENV = ("UPSTREAM_MODE", "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_API_KEY",

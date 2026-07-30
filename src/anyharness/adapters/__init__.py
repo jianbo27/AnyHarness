@@ -1,11 +1,49 @@
-"""HTTP adapters for agent rollouts (vendored from Slime).
+"""HTTP adapters for agent rollouts.
 
-Only the Anthropic Messages adapter is vendored; the OpenAI adapter is dropped.
-The upstream call inside BaseAdapter._run_turn is made pluggable via
-UPSTREAM_MODE (sglang | messages) — see adapters.common.
+``AnthropicAdapter`` is the concrete adapter (registers /v1/messages,
+/v1/chat/completions, /v1/responses); the per-protocol translate/respond logic
+lives in :mod:`anyharness.adapters.messages`, :mod:`...chat`, :mod:`...responses`,
+and shared helpers in :mod:`anyharness.adapters._common`. The package facade
+re-exports the adapter + the commonly-used protocol functions so callers can
+``from anyharness.adapters import AnthropicAdapter, _translate_messages`` without
+reaching into the protocol submodules. The upstream call inside
+BaseAdapter._run_turn is pluggable via UPSTREAM_MODE
+(sglang | messages | chat | responses | tinker | completions).
 """
 
-from anyharness.adapters.anthropic import AnthropicAdapter
-from anyharness.adapters.common import BaseAdapter
+from anyharness.adapters._common import (
+    ToolMessage,
+    _build_reply_parts_from_blocks,
+    _request_session_id,
+    _sse_stream,
+)
+from anyharness.adapters.adapter import AnthropicAdapter
+from anyharness.adapters.chat import (
+    ChatDownstream,
+    _respond_chat,
+    _translate_chat,
+    chat_response_to_blocks,
+)
+from anyharness.adapters.common import BaseAdapter, DownstreamFormat
+from anyharness.adapters.messages import (
+    MessagesDownstream,
+    _build_reply_parts,
+    _count_tokens,
+    _fold_mid_list_system_into_user,
+    _render_response,
+    _render_stream,
+    _strip_cache_control_scope,
+    _tools_to_chat_tools,
+    _translate_messages,
+    chat_tools_to_anthropic_tools,
+    hub_to_anthropic_messages,
+)
+from anyharness.adapters.responses import (
+    ResponsesDownstream,
+    _respond_responses,
+    _responses_sse_stream,
+    _translate_responses,
+    responses_output_to_blocks,
+)
 
 __all__ = ["AnthropicAdapter", "BaseAdapter"]

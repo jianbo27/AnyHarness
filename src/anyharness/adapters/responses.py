@@ -1,0 +1,384 @@
+"""OpenAI ``/v1/responses`` downstream: translate + respond + block extract + SSE.
+
+Holds :class:`ResponsesDownstream` (moved verbatim from ``common.py``) and the
+responses-mode functions (moved verbatim from ``anthropic.py``). No behaviour
+change: bodies are verbatim moves. ``responses.py`` may top-level import only
+``_common`` + ``common``; it does NOT import ``messages`` or ``chat`` (a
+cross-protocol top-level import would re-introduce a cycle).
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from typing import Any
+
+from aiohttp import web
+
+from anyharness.adapters._common import ToolMessage
+from anyharness.adapters.common import _DelegatingDownstream, tool_call_dict
+
+
+class ResponsesDownstream(_DelegatingDownstream):
+    """OpenAI ``/v1/responses``: translate/respond via ``_translate_responses``
+    / ``_respond_responses`` on the adapter."""
+
+    def translate(self, body):
+        return self._a._translate_responses(body)
+
+    async def respond(self, request, body, reply, in_tok, out_tok, stream):
+        return await self._a._respond_responses(request, body, reply, in_tok, out_tok, stream)
+
+
+def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
+    """Translate a Responses API request to the tree's hub format.
+
+    Responses API ``input`` is either a string or a list of items (messages
+    + function_call + function_call_output). We convert to the OpenAI
+    chat-completions message shape the tree stores.
+
+    Item types in input:
+    - {type:"message", role, content:[{type:"input_text"/"output_text", text}]}
+    - {type:"function_call", name, arguments(str), call_id}
+    - {type:"function_call_output", call_id, output(str)}
+    """
+    raw_input = body.get("input")
+    if isinstance(raw_input, str):
+        return [{"role": "user", "content": raw_input}], body.get("tools")
+
+    translated: list[dict] = []
+    # Reasoning arrives as its own item just before the assistant turn it
+    # belongs to; held here until that turn is built. See the `reasoning`
+    # branch below.
+    pending_reasoning = ""
+    instructions = body.get("instructions")
+    if instructions:
+        translated.append({"role": "system", "content": instructions})
+
+    for item in (raw_input or []):
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        # `type` is optional for message items: the Responses API accepts bare
+        # {role, content} entries and that is what the OpenAI SDK and Codex CLI
+        # actually send. Treat a typeless item carrying a role as a message --
+        # without this the whole prompt is silently dropped and the model is
+        # asked to answer nothing.
+        if itype is None and item.get("role"):
+            itype = "message"
+        if itype == "reasoning":
+            # Reasoning is replayed as its OWN top-level item, ahead of the
+            # assistant message (or function_call) it belongs to. The generated
+            # turn stores it as `reasoning_content` ON that assistant message,
+            # so it has to be re-attached here or the replay will not compare
+            # equal to the stored node and the tree forks on every thinking
+            # turn. Codex also sends `encrypted_content` (opaque, not
+            # round-trippable); the plaintext summary is what we can recover.
+            texts = [
+                p.get("text", "") for p in (item.get("summary") or [])
+                if isinstance(p, dict)
+            ]
+            pending_reasoning = "".join(texts)
+            continue
+        if itype == "message":
+            role = item.get("role", "user")
+            content_parts = item.get("content") or []
+            # content is a list of {type:"input_text"/"output_text", text}
+            if isinstance(content_parts, str):
+                msg = {"role": role, "content": content_parts}
+            else:
+                texts = [p.get("text", "") for p in content_parts if isinstance(p, dict)]
+                msg = {"role": role, "content": "".join(texts)}
+            # OpenAI Responses uses "developer" for the system prompt; the hub
+            # format (and chat templates) use "system", so normalize.
+            if msg["role"] == "developer":
+                msg["role"] = "system"
+            if pending_reasoning and role == "assistant":
+                msg["reasoning_content"] = pending_reasoning
+                pending_reasoning = ""
+            translated.append(msg)
+        elif itype == "function_call":
+            # assistant tool call — arguments is a JSON string
+            args = item.get("arguments", "{}")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args else {}
+                except (ValueError, TypeError):
+                    args = {"_raw": args}
+            # The wire-only call id is dropped here on purpose, exactly as the
+            # messages-mode replay does via tool_call_dict: the tree matches
+            # history by dict equality, so a generated assistant turn (whose id
+            # _build_reply_parts_from_blocks also drops) must compare equal to
+            # this replayed echo. Keeping the id on one side only would fork the
+            # tree on every tool call.
+            tc = tool_call_dict(item.get("name", ""), args if isinstance(args, dict) else {})
+            # The Responses API splits one assistant turn across items: the
+            # text is a `message`, each tool call a sibling `function_call`.
+            # The chat shape the tree stores puts text + tool_calls on a SINGLE
+            # assistant message, which is what the generated node looks like --
+            # so fold this call into the immediately preceding assistant
+            # message instead of emitting a second turn (and fold sibling
+            # function_calls together into one multi-call turn).
+            prev = translated[-1] if translated else None
+            if isinstance(prev, dict) and prev.get("role") == "assistant" and not isinstance(prev, ToolMessage):
+                prev.setdefault("tool_calls", []).append(tc)
+                if pending_reasoning and not prev.get("reasoning_content"):
+                    prev["reasoning_content"] = pending_reasoning
+                pending_reasoning = ""
+            else:
+                tc_msg: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": [tc]}
+                if pending_reasoning:
+                    tc_msg["reasoning_content"] = pending_reasoning
+                    pending_reasoning = ""
+                translated.append(tc_msg)
+        elif itype == "function_call_output":
+            # tool result — output is a string
+            translated.append(ToolMessage(role="tool",
+                content=item.get("output", ""),
+                tool_call_id=item.get("call_id") or item.get("id") or ""))
+
+    # tools in Responses API use the same function shape
+    return translated, body.get("tools")
+
+
+def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
+    """Convert an OpenAI Responses API response to Anthropic content blocks.
+
+    Responses mode targets vLLM's /v1/responses (the only Responses impl with
+    logprobs). The response has ``output`` (list of ResponseOutputItem), each with
+    ``content`` (list of output parts). We extract text + tool calls into the
+    Anthropic block shape the messages-mode reply path expects.
+
+    Returns ``(blocks, stop_reason)``.
+    """
+    blocks: list[dict] = []
+    has_tool_use = False
+    status = getattr(response, "status", "completed")
+
+    def _get(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    for item in getattr(response, "output", []) or []:
+        item_type = getattr(item, "type", None)
+
+        # `function_call` and `reasoning` are TOP-LEVEL output items in the real
+        # Responses API -- they are siblings of the message item, not parts inside
+        # its `content`. Only scanning nested content silently drops every tool
+        # call and all reasoning (an agent loop then sees an empty assistant turn
+        # and stalls). Handle them here, then fall through for message items.
+        if item_type == "function_call":
+            has_tool_use = True
+            args = _get(item, "arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args else {}
+                except (ValueError, TypeError):
+                    args = {"_raw": args}
+            blocks.append({
+                "type": "tool_use",
+                "id": _get(item, "call_id") or _get(item, "id") or "",
+                "name": _get(item, "name") or "tool",
+                "input": args if isinstance(args, dict) else {},
+            })
+            continue
+        if item_type == "reasoning":
+            texts = []
+            for part in _get(item, "summary") or []:
+                text = _get(part, "text")
+                if text:
+                    texts.append(str(text))
+            joined = "".join(texts)
+            if joined:
+                blocks.append({"type": "thinking", "thinking": joined})
+            continue
+
+        # message item: {role, content:[{type:output_text, text}, ...]}
+        content = getattr(item, "content", []) or []
+        for part in content:
+            if not isinstance(part, dict) and not hasattr(part, "type"):
+                continue
+            pt = getattr(part, "type", None) if not isinstance(part, dict) else part.get("type")
+            if pt == "output_text":
+                text = getattr(part, "text", None) if not isinstance(part, dict) else part.get("text")
+                if text:
+                    blocks.append({"type": "text", "text": text})
+            elif pt == "function_call":
+                has_tool_use = True
+                name = getattr(part, "name", None) if not isinstance(part, dict) else part.get("name")
+                args = getattr(part, "arguments", None) if not isinstance(part, dict) else part.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args) if args else {}
+                    except (ValueError, TypeError):
+                        args = {"_raw": args}
+                call_id = getattr(part, "call_id", None) or getattr(part, "id", None) if not isinstance(part, dict) else part.get("call_id") or part.get("id")
+                blocks.append({"type": "tool_use", "id": call_id or "", "name": name or "tool", "input": args if isinstance(args, dict) else {}})
+            elif pt == "reasoning":
+                # reasoning content (vLLM may expose it)
+                summary = getattr(part, "summary", None) if not isinstance(part, dict) else part.get("summary")
+                if summary:
+                    blocks.append({"type": "thinking", "thinking": str(summary)})
+
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+
+    if has_tool_use:
+        stop_reason = "tool_use"
+    elif status in ("incomplete", "failed"):
+        stop_reason = "max_tokens"
+    else:
+        stop_reason = "end_turn"
+    return blocks, stop_reason
+
+
+async def _respond_responses(request, body, reply, in_tok, out_tok, stream) -> web.StreamResponse:
+    """Render the reply as an OpenAI Responses API response.
+
+    The manager_message (chat shape) is converted to Responses output items:
+    - text content -> ResponseOutputMessage with output_text parts
+    - tool_calls -> ResponseFunctionToolCall items
+    """
+    mm = reply.manager_message
+    fr = reply.finish_reason
+    resp_id = f"resp_{secrets.token_hex(12)}"
+    model = body.get("model", "slime-actor")
+
+    output: list[dict] = []
+    msg_item: dict[str, Any] = {"id": f"msg_{secrets.token_hex(8)}", "type": "message", "role": "assistant", "status": "completed"}
+    content_parts = []
+    if mm.get("reasoning_content"):
+        # reasoning as a separate item (simplified — not full reasoning API)
+        output.append({"id": f"rs_{secrets.token_hex(8)}", "type": "reasoning", "summary": [{"type": "summary_text", "text": mm["reasoning_content"]}]})
+    if mm.get("content"):
+        content_parts.append({"type": "output_text", "text": mm["content"]})
+    msg_item["content"] = content_parts
+    output.append(msg_item)
+
+    # function_call items from tool_calls
+    for tc in mm.get("tool_calls") or []:
+        fn = tc.get("function", {})
+        args = fn.get("arguments", {})
+        if isinstance(args, dict):
+            args = json.dumps(args, ensure_ascii=False)
+        output.append({"id": f"fc_{secrets.token_hex(8)}", "type": "function_call",
+            "call_id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": args})
+
+    status = "completed" if fr not in ("length",) else "incomplete"
+    resp = {
+        "id": resp_id, "object": "response", "model": model,
+        "output": output, "status": status,
+        "usage": {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok},
+    }
+    if not stream:
+        return web.json_response(resp)
+    return await _responses_sse_stream(request, resp)
+
+
+async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamResponse:
+    """Replay a finished Responses payload as the Responses SSE event sequence.
+
+    We already have the complete reply, so this is a faithful re-emission rather
+    than incremental generation: each output item is announced, its content sent
+    as a single delta, then marked done. Clients that require the lifecycle
+    events -- notably the Codex CLI, which hard-fails with "stream closed before
+    response.completed" without them -- accept this.
+
+    Event order per the Responses spec:
+      response.created -> response.in_progress
+        -> response.output_item.added
+             (text)     response.output_text.delta / .done
+             (reasoning) response.reasoning_summary_text.delta / .done
+             (fn call)  response.function_call_arguments.delta / .done
+           response.output_item.done
+      -> response.completed
+    Every event carries a monotonic ``sequence_number``.
+    """
+    out = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    await out.prepare(request)
+
+    seq = 0
+
+    async def send(event_type: str, payload: dict) -> None:
+        nonlocal seq
+        body = {"type": event_type, "sequence_number": seq, **payload}
+        seq += 1
+        await out.write(f"event: {event_type}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n".encode())
+
+    items = resp.get("output") or []
+    # response.created/in_progress advertise the response with output still empty.
+    shell = {k: v for k, v in resp.items() if k != "output"}
+    await send("response.created", {"response": {**shell, "status": "in_progress", "output": []}})
+    await send("response.in_progress", {"response": {**shell, "status": "in_progress", "output": []}})
+
+    for idx, item in enumerate(items):
+        itype = item.get("type")
+        await send("response.output_item.added", {"output_index": idx, "item": item})
+        item_id = item.get("id", "")
+
+        if itype == "message":
+            for cidx, part in enumerate(item.get("content") or []):
+                if part.get("type") != "output_text":
+                    continue
+                text = part.get("text") or ""
+                await send("response.content_part.added", {
+                    "item_id": item_id, "output_index": idx, "content_index": cidx,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                })
+                if text:
+                    await send("response.output_text.delta", {
+                        "item_id": item_id, "output_index": idx,
+                        "content_index": cidx, "delta": text,
+                    })
+                await send("response.output_text.done", {
+                    "item_id": item_id, "output_index": idx,
+                    "content_index": cidx, "text": text,
+                })
+                await send("response.content_part.done", {
+                    "item_id": item_id, "output_index": idx, "content_index": cidx,
+                    "part": {"type": "output_text", "text": text, "annotations": []},
+                })
+        elif itype == "reasoning":
+            for sidx, summary in enumerate(item.get("summary") or []):
+                text = summary.get("text") or ""
+                if text:
+                    await send("response.reasoning_summary_text.delta", {
+                        "item_id": item_id, "output_index": idx,
+                        "summary_index": sidx, "delta": text,
+                    })
+                await send("response.reasoning_summary_text.done", {
+                    "item_id": item_id, "output_index": idx,
+                    "summary_index": sidx, "text": text,
+                })
+        elif itype == "function_call":
+            args = item.get("arguments") or ""
+            if args:
+                await send("response.function_call_arguments.delta", {
+                    "item_id": item_id, "output_index": idx, "delta": args,
+                })
+            await send("response.function_call_arguments.done", {
+                "item_id": item_id, "output_index": idx, "arguments": args,
+            })
+
+        await send("response.output_item.done", {"output_index": idx, "item": item})
+
+    terminal = "response.completed" if resp.get("status") == "completed" else "response.incomplete"
+    await send(terminal, {"response": resp})
+    await out.write_eof()
+    return out
+
+
+__all__ = [
+    "ResponsesDownstream",
+    "responses_output_to_blocks",
+    "_translate_responses",
+    "_respond_responses",
+    "_responses_sse_stream",
+]

@@ -98,7 +98,7 @@ async def _fake_acompletion_no_usage(**kw):
 
 def test_chat_upstream_surfaces_usage(monkeypatch):
     import litellm
-    from anyharness.adapters.anthropic import AnthropicAdapter
+    from anyharness.adapters import AnthropicAdapter
 
     monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_with_usage)
     saved = _env("chat")
@@ -131,7 +131,7 @@ def test_result_usage_drives_token_counts():
 
 def test_token_level_message_level_false():
     """sglang/tinker declare message_level False (token-level, no usage surfacing)."""
-    from anyharness.adapters.anthropic import AnthropicAdapter
+    from anyharness.adapters import AnthropicAdapter
 
     saved = _env("sglang")
     try:
@@ -151,7 +151,7 @@ def test_token_level_message_level_false():
 def test_usage_falls_back_when_upstream_omits(monkeypatch):
     """No usage on the response -> SamplingResult.usage None -> local counts."""
     import litellm
-    from anyharness.adapters.anthropic import AnthropicAdapter
+    from anyharness.adapters import AnthropicAdapter
 
     monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_no_usage)
     saved = _env("chat")

@@ -7,7 +7,7 @@ This module mirrors that leaf-walk but linearizes each leaf chain into a
 routing leaf whose ``prompt`` IS the full OpenAI/HF messages conversation.
 
 The conversion from Anthropic content-blocks to OpenAI messages reuses the
-pure-function logic from :mod:`anyharness.adapters.anthropic`
+pure-function logic from :mod:`anyharness.adapters` (messages/chat/responses submodules)
 (:func:`_translate_messages` + :func:`_tools_to_chat_tools`), copied here to
 avoid a circular import (``adapters`` imports ``trajectory``, which this module
 augments). The tree itself is left untouched: ``record_turn`` already built it,
@@ -116,7 +116,7 @@ def anthropic_wire_to_sft(
     SFT messages (+ tools schema).
 
     Rules (faithful copy of
-    :func:`anyharness.adapters.anthropic._translate_messages` +
+    :func:`anyharness.adapters._translate_messages` +
     :func:`_tools_to_chat_tools`):
 
     * ``system`` (top-level or role) -> ``{"role":"system","content":str}``.
@@ -243,7 +243,7 @@ def _tools_to_chat_tools(anth_tools: list[dict] | None) -> list[dict] | None:
     schema defaults to ``{"type":"object","additionalProperties":True}``
     (GAP C: matches :func:`export_covered_claude_events_to_glm52_sft.anthropic_tool_to_glm52_def`,
     i.e. what the model saw at rollout). Faithful copy of
-    :func:`anyharness.adapters.anthropic._tools_to_chat_tools` modulo the
+    :func:`anyharness.adapters._tools_to_chat_tools` modulo the
     default-schema alignment.
     """
     if not anth_tools:

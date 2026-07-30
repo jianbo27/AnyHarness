@@ -1,4 +1,4 @@
-"""Tests for the SSE/HTTP wire-rendering handlers in adapters/anthropic.py.
+"""Tests for the SSE/HTTP wire-rendering handlers in adapters/messages.py + chat.py + responses.py.
 
 Drives the render functions through an aiohttp TestServer + TestClient to
 capture SSE bytes. The repo style is plain `def test` + `asyncio.run` (no
@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.anthropic import (  # noqa: E402
+from anyharness.adapters import (  # noqa: E402
     _count_tokens,
     _render_response,
     _render_stream,

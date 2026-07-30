@@ -22,3 +22,4 @@ venv/
 
 # openspec: spec-driven planning artifacts are local-only (changes + main specs)
 openspec/
+.coverage

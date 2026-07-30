@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from anyharness.adapters.anthropic import (
+from anyharness.adapters import (
     _build_reply_parts_from_blocks,
     _translate_messages,
 )
@@ -118,7 +118,7 @@ def _body_with_cc_quirks() -> dict:
 
 
 def test_context_management_stripped():
-    from anyharness.adapters.anthropic import _strip_cache_control_scope
+    from anyharness.adapters.messages import _strip_cache_control_scope
     body = _body_with_cc_quirks()
     _strip_cache_control_scope(body)
     body.pop("context_management", None)

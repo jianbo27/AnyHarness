@@ -387,38 +387,16 @@ class _DelegatingDownstream:
         self._a = adapter
 
 
-class MessagesDownstream(_DelegatingDownstream):
-    """Anthropic ``/v1/messages``: the adapter's own hooks (``_translate``,
-    ``_build_reply``, ``_respond``) already speak this format, so delegate."""
-
-    def translate(self, body):
-        return self._a._translate(body)
-
-    async def respond(self, request, body, reply, in_tok, out_tok, stream):
-        return await self._a._respond(request, body, reply, in_tok, out_tok, stream)
-
-
-class ChatDownstream(_DelegatingDownstream):
-    """OpenAI ``/v1/chat/completions``: translate/respond bodies live on the
-    adapter (``_translate_chat`` / ``_respond_chat``); delegate there so a
-    future move of the body into this class is a verbatim cut, not a rewrite."""
-
-    def translate(self, body):
-        return self._a._translate_chat(body)
-
-    async def respond(self, request, body, reply, in_tok, out_tok, stream):
-        return await self._a._respond_chat(request, body, reply, in_tok, out_tok, stream)
-
-
-class ResponsesDownstream(_DelegatingDownstream):
-    """OpenAI ``/v1/responses``: translate/respond via ``_translate_responses``
-    / ``_respond_responses`` on the adapter."""
-
-    def translate(self, body):
-        return self._a._translate_responses(body)
-
-    async def respond(self, request, body, reply, in_tok, out_tok, stream):
-        return await self._a._respond_responses(request, body, reply, in_tok, out_tok, stream)
+# The three downstream impl classes (MessagesDownstream / ChatDownstream /
+# ResponsesDownstream) have moved to the per-protocol modules
+# (adapters.messages / .chat / .responses) alongside the wire logic they
+# delegate to. BaseAdapter.__init__ constructs them via a lazy import there
+# (see below) so a top-level ``from .messages import ...`` here would cycle
+# (messages top-level imports common). The lazy import keeps the cycle at bay:
+# the class object is resolved only at construction time, after common.py has
+# finished loading. The names remain importable from the protocol modules and
+# from the per-protocol modules (messages/chat/responses), so existing ``isinstance`` checks and
+# ``from anyharness.adapters.X import Y`` lines keep resolving.
 
 
 def _render_token_ids(
@@ -723,6 +701,13 @@ class BaseAdapter:
         # The three inbound (downstream) wire formats, built once: per-route
         # selection (the route handler passes the right one into _run_turn) so
         # the shared pipeline never branches on a downstream_format string.
+        # Lazy import: the impl classes now live in the per-protocol modules
+        # (adapters.messages/.chat/.responses), which top-level import common,
+        # so importing them at module load here would cycle. Constructed at
+        # __init__ time (after common.py is fully loaded) -> no cycle.
+        from anyharness.adapters.messages import MessagesDownstream
+        from anyharness.adapters.chat import ChatDownstream
+        from anyharness.adapters.responses import ResponsesDownstream
         self.messages_downstream = MessagesDownstream(self)
         self.chat_downstream = ChatDownstream(self)
         self.responses_downstream = ResponsesDownstream(self)
@@ -891,7 +876,7 @@ class BaseAdapter:
         so a default is supplied when the downstream body omits it (the Responses
         API spells it ``max_output_tokens``).
         """
-        from anyharness.adapters.anthropic import (
+        from anyharness.adapters.messages import (
             chat_tools_to_anthropic_tools,
             hub_to_anthropic_messages,
         )
@@ -1148,7 +1133,7 @@ class BaseAdapter:
 
         Returns a dict with: blocks, stop_reason, usage, output_ids, output_log_probs.
         """
-        from anyharness.adapters.anthropic import chat_response_to_blocks
+        from anyharness.adapters.chat import chat_response_to_blocks
 
         cfg = self.config.chat
         base_url = cfg.base_url or ""
@@ -1260,7 +1245,7 @@ class BaseAdapter:
         """
         import litellm
 
-        from anyharness.adapters.anthropic import chat_response_to_blocks
+        from anyharness.adapters.chat import chat_response_to_blocks
 
         cfg = self.config.chat
         base_url = cfg.base_url or ""
@@ -1478,7 +1463,7 @@ class BaseAdapter:
         """
         import litellm
 
-        from anyharness.adapters.anthropic import responses_output_to_blocks
+        from anyharness.adapters.responses import responses_output_to_blocks
 
         cfg = self.config.responses
         base_url = cfg.base_url or ""
@@ -1661,7 +1646,7 @@ class BaseAdapter:
         rendering) is left to the adapter's _respond, which re-renders from the
         original body; here we only populate what the trajectory records.
         """
-        from .anthropic import _build_reply_parts_from_blocks  # local to avoid cycle
+        from anyharness.adapters._common import _build_reply_parts_from_blocks  # local to avoid cycle
 
         blocks = self._recover_text_tool_calls(blocks, tools_schema)
         manager_message, stop_reason = _build_reply_parts_from_blocks(blocks, finish)
@@ -1919,6 +1904,8 @@ class BaseAdapter:
             # format so _call_messages_upstream can translate when it is not.
             # The downstream object's class name maps back to the wire-format token
             # _call_messages_upstream compares against ("messages" only).
+            from anyharness.adapters.messages import MessagesDownstream
+            from anyharness.adapters.chat import ChatDownstream
             self._downstream_format = (
                 "messages" if isinstance(downstream, MessagesDownstream) else
                 "chat" if isinstance(downstream, ChatDownstream) else

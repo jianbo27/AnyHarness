@@ -1,4 +1,4 @@
-"""Tests for the pure translation functions in adapters/anthropic.py.
+"""Tests for the pure translation functions in adapters/messages.py + chat.py + responses.py.
 
 hub_to_anthropic_messages, chat_tools_to_anthropic_tools /
 _tools_to_chat_tools (round-trip), chat_response_to_blocks,
@@ -16,7 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.anthropic import (  # noqa: E402
+from anyharness.adapters import (  # noqa: E402
     _tools_to_chat_tools,
     chat_response_to_blocks,
     chat_tools_to_anthropic_tools,

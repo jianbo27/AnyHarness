@@ -88,7 +88,7 @@ def _vllm_resp(content, tool_calls=None):
 
 def test_tool_call_replay_uses_raw_http(monkeypatch):
     import litellm
-    from anyharness.adapters.anthropic import AnthropicAdapter
+    from anyharness.adapters import AnthropicAdapter
     from anyharness.adapters import common as C
 
     litellm_called = []
@@ -121,7 +121,7 @@ def test_tool_call_replay_uses_raw_http(monkeypatch):
 
 def test_tool_free_turn_uses_litellm(monkeypatch):
     import litellm
-    from anyharness.adapters.anthropic import AnthropicAdapter
+    from anyharness.adapters import AnthropicAdapter
     from anyharness.adapters import common as C
 
     litellm_called = []
@@ -154,7 +154,7 @@ def test_tool_free_turn_uses_litellm(monkeypatch):
 
 
 def test_raw_path_returns_paired_ids_logprobs(monkeypatch):
-    from anyharness.adapters.anthropic import AnthropicAdapter
+    from anyharness.adapters import AnthropicAdapter
     from anyharness.adapters import common as C
 
     session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_resp("done", tool_calls=[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}])))

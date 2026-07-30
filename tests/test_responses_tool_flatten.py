@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from anyharness.adapters.anthropic import AnthropicAdapter  # noqa: E402
+from anyharness.adapters import AnthropicAdapter  # noqa: E402
 
 SAVED = ("UPSTREAM_MODE", "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_MODEL",
          "SLIME_RESPONSES_API_KEY")

@@ -27,7 +27,7 @@ src/anyharness/
                          #   (sglang /generate, vLLM /v1/completions, vLLM chat,
                          #    Responses, Tinker asample)
   harness/
-    claude_code.py      # ClaudeCodeHarness + Sandbox/LocalSandbox/E2BSandbox
+    claude_code.py      # ClaudeCodeHarness (subprocess, no sandbox)
   cli.py                # main(): adapter-in-thread -> harness -> finish_session -> dump
   dump.py               # dump_samples -> trajectories.jsonl + .md (+ .pt)
   sharegpt_dump.py     # fold a tree into ShareGPT (reasoning + thinking_signature)
@@ -55,7 +55,7 @@ pip install -e ".[sglang,test]"   # sglang mode + tests
 pip install -e ".[test]"
 ```
 
-The `claude` CLI must already be on `PATH` (Slime installs it inside E2B; this
+The `claude` CLI must already be on `PATH` (the harness runs it directly; this
 harness skips that step). Override with `CLAUDE_BIN=/path/to/claude`.
 
 ## Usage
@@ -186,7 +186,6 @@ where we send token ids rather than messages. It is not implemented.
 | `CLAUDE_MODEL` | `slime-actor` | model name advertised to the CLI |
 | `PROMPT` | — | the task prompt (required) |
 | `OUTPUT_DIR` | `./trajectories` | where samples are written |
-| `SANDBOX` | `local` | `local` (LocalSandbox) or `e2b` (E2BSandbox) |
 | `TIME_BUDGET_SEC` | `600` | harness time budget |
 | `CLAUDE_BIN` | `claude` | path to the claude CLI |
 | `TOOL_PARSER` / `REASONING_PARSER` | — | sglang parser names |

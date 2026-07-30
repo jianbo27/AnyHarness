@@ -1,16 +1,9 @@
-"""Claude Code harness — a simplified, sandbox-pluggable version of Slime's.
+"""Claude Code harness — launches the Claude Code CLI against the adapter.
 
-Slime's harness runs the Claude Code CLI *inside an E2B sandbox*: it installs
-Node + the npm CLI, pre-acks bypass-permissions, then launches
-``claude -p ... --output-format stream-json`` against the local
-MetaAdapter.
-
-This module keeps the launch-and-wait shape but drops the E2B coupling: the
-sandbox is a pluggable :class:`Sandbox` protocol with two implementations
-(:class:`LocalSandbox` for dev/testing, :class:`E2BSandbox` for real tasks). The
-npm-install step is removed — **the ``claude`` CLI is assumed to already be on
-PATH** (see :meth:`ClaudeCodeHarness.run`). ``write_config`` is kept as an
-optional pre-ack step.
+The harness runs claude directly via asyncio subprocess (no sandbox
+abstraction): it pre-acks bypass-permissions, launches
+``claude -p <prompt> --output-format stream-json`` against the local
+MetaAdapter (``ANTHROPIC_BASE_URL``), and waits within the time budget.
 
 The adapter the CLI talks to is served out-of-process by ``cli.py`` (an
 aiohttp app exposing ``/v1/messages``); the harness only needs its URL.
@@ -24,134 +17,15 @@ import logging
 import os
 import shlex
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
-
-
-# ===========================================================================
-# Sandbox protocol + implementations
-# ===========================================================================
-
-
-@runtime_checkable
-class Sandbox(Protocol):
-    """Minimal command-execution surface a harness needs.
-
-    Mirrors the subset of Slime's ``slime/agent/sandbox.py`` the harness calls:
-    ``exec`` (run a shell command, capture stdout) and ``write_file`` (seed a
-    path with bytes/text). ``exec`` returns ``(exit_code, stdout)``.
-    """
-
-    async def exec(
-        self,
-        cmd: str,
-        *,
-        env: dict[str, str] | None = None,
-        workdir: str | None = None,
-        timeout: float | None = None,
-    ) -> tuple[int, str]:
-        ...
-
-    async def write_file(self, path: str, content: str | bytes) -> None:
-        ...
-
-
-class LocalSandbox:
-    """Run commands on the local host via ``asyncio.create_subprocess_exec``.
-
-    For dev/testing: no sandboxing. Commands run through ``bash -c`` so shell
-    features (pipes, ``&&``, redirects) work, matching how Slime's sandbox
-    treats ``exec(cmd)`` as a shell string.
-    """
-
-    def __init__(self) -> None:
-        self._env: dict[str, str] = dict(os.environ)
-
-    async def exec(
-        self,
-        cmd: str,
-        *,
-        env: dict[str, str] | None = None,
-        workdir: str | None = None,
-        timeout: float | None = None,
-    ) -> tuple[int, str]:
-        full_env = {**self._env, **(env or {})}
-        proc = await asyncio.create_subprocess_exec(
-            "bash",
-            "-c",
-            cmd,
-            cwd=workdir,
-            env=full_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return (-1, f"<command timed out after {timeout}s>")
-        text = out.decode(errors="replace") if out else ""
-        return (proc.returncode if proc.returncode is not None else -1, text)
-
-    async def write_file(self, path: str, content: str | bytes) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, str):
-            p.write_text(content, encoding="utf-8")
-        else:
-            p.write_bytes(content)
-
-
-class E2BSandbox:
-    """Thin async wrapper over ``e2b_code_interpreter.AsyncSandbox``.
-
-    Used for real tasks; the e2b SDK is imported lazily so the module loads
-    without it. Mirrors Slime's ``sandbox.exec`` (``sbx.commands.run``) and
-    ``sandbox.write_file`` (``sbx.files.write``).
-    """
-
-    def __init__(self, sbx: Any | None = None, *, api_key: str | None = None) -> None:
-        if sbx is not None:
-            self._sbx = sbx
-        else:
-            from e2b_code_interpreter import AsyncSandbox
-
-            self._sbx = AsyncSandbox.create(api_key=api_key) if api_key else AsyncSandbox.create()
-
-    async def exec(
-        self,
-        cmd: str,
-        *,
-        env: dict[str, str] | None = None,
-        workdir: str | None = None,
-        timeout: float | None = None,
-    ) -> tuple[int, str]:
-        result = await self._sbx.commands.run(
-            cmd,
-            envs=env or None,
-            cwd=workdir,
-            timeout=timeout,
-        )
-        return (getattr(result, "exit_code", 0), getattr(result, "stdout", "") or "")
-
-    async def write_file(self, path: str, content: str | bytes) -> None:
-        data = content.encode() if isinstance(content, str) else content
-        await self._sbx.files.write(path, data)
-
-
-# ===========================================================================
-# Harness
-# ===========================================================================
 
 
 class ClaudeCodeHarness:
     """Launch the Claude Code CLI against the trajectory-capturing adapter.
 
-    Unlike Slime's E2B-coupled harness, this one is sandbox-agnostic: pass any
-    :class:`Sandbox` (LocalSandbox / E2BSandbox) to :meth:`run`. The npm CLI
-    install is gone — ``claude`` must already be on PATH (documented below).
+    Run via :meth:`run`, passing the adapter URL + session id. The harness
+    runs claude directly on the local host (asyncio subprocess).
     """
 
     name = "claude_code"
@@ -168,48 +42,50 @@ class ClaudeCodeHarness:
     }
 
     # Assumption: the `claude` CLI is installed and on PATH before run() is
-    # called. Slime installs it inside the sandbox via install_npm_cli; that
-    # step is intentionally removed here. Override the binary with CLAUDE_BIN
-    # (default "claude") if it lives elsewhere.
+    # called. Override the binary with CLAUDE_BIN (default "claude") if it
+    # lives elsewhere.
     claude_bin_env = "CLAUDE_BIN"
 
     def __init__(self, *, model: str | None = None) -> None:
         self.model = model or os.environ.get("CLAUDE_MODEL", "slime-actor")
 
-    async def write_config(self, sb: Sandbox, workdir: str) -> None:
-        """Install the claude CLI (if missing) + pre-ack bypass-permissions.
+    async def write_config(self, workdir: str) -> None:
+        """Pre-ack bypass-permissions so claude starts headless.
 
-        The default e2b image has node but not claude-code; install it globally
-        (needs sudo on the non-root default user). Then write ~/.claude.json +
-        ~/.claude/settings.json with hasCompletedOnboarding +
-        bypassPermissionsModeAccepted so claude-code starts headless.
+        Installs the claude CLI if it isn't on PATH (idempotent), then writes
+        ``~/.claude.json`` + ``~/.claude/settings.json`` with
+        ``hasCompletedOnboarding`` + ``bypassPermissionsModeAccepted``.
         """
         # Install the CLI if it isn't on PATH yet (idempotent: skip if present).
         try:
-            await sb.exec(
+            proc = await asyncio.create_subprocess_exec(
+                "bash", "-c",
                 "command -v claude >/dev/null 2>&1 || "
                 "sudo npm install -g @anthropic-ai/claude-code >/tmp/cc_install.log 2>&1; "
                 "echo INSTALL_RC=$?",
-                timeout=180,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
             )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=180)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
         except Exception:
             logger.warning("claude-code install step failed (continuing)")
+
         settings = json.dumps({"hasCompletedOnboarding": True, "bypassPermissionsModeAccepted": True})
         home = os.environ.get("HOME", "/root")
         try:
-            await sb.exec(
-                f"mkdir -p {shlex.quote(home + '/.claude')} && "
-                f"echo {shlex.quote(settings)} "
-                f"| tee {shlex.quote(home + '/.claude.json')} "
-                f"{shlex.quote(home + '/.claude/settings.json')} > /dev/null",
-                timeout=30,
-            )
+            claude_dir = Path(home) / ".claude"
+            claude_dir.mkdir(parents=True, exist_ok=True)
+            (Path(home) / ".claude.json").write_text(settings, encoding="utf-8")
+            (claude_dir / "settings.json").write_text(settings, encoding="utf-8")
         except Exception:
             logger.warning("write_config failed (continuing); bypass-permissions may prompt")
 
     async def run(
         self,
-        sb: Sandbox,
         *,
         workdir: str,
         session_id: str,
@@ -228,7 +104,7 @@ class ClaudeCodeHarness:
         claude-code carry the real upstream credential from ANTHROPIC_AUTH_TOKEN /
         ANTHROPIC_API_KEY so the adapter can forward it verbatim to the upstream.
         """
-        await self.write_config(sb, workdir)
+        await self.write_config(workdir)
 
         claude_bin = os.environ.get(self.claude_bin_env, "claude")
         cmd = f"{shlex.quote(claude_bin)} -p {shlex.quote(prompt)} {self.launch_flags}"
@@ -246,14 +122,26 @@ class ClaudeCodeHarness:
             # header; the adapter forwards it verbatim to the messages upstream.
             env["ANTHROPIC_AUTH_TOKEN"] = upstream_token
 
-        exit_code, out = await sb.exec(
-            cmd, env=env, workdir=workdir, timeout=time_budget_sec
+        full_env = {**os.environ, **env}
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", cmd,
+            cwd=workdir,
+            env=full_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
         )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=time_budget_sec)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning("claude_code run timed out after %ds", time_budget_sec)
+            return -1
+        text = out.decode(errors="replace") if out else ""
+        exit_code = proc.returncode if proc.returncode is not None else -1
         if exit_code != 0:
-            logger.warning(
-                "claude_code run exited %d; tail:\n%s", exit_code, out[-1500:]
-            )
+            logger.warning("claude_code run exited %d; tail:\n%s", exit_code, text[-1500:])
         return exit_code
 
 
-__all__ = ["Sandbox", "LocalSandbox", "E2BSandbox", "ClaudeCodeHarness"]
+__all__ = ["ClaudeCodeHarness"]

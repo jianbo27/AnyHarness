@@ -1,12 +1,11 @@
-"""Sandbox-pluggable harness for launching coding-agent CLIs.
+"""Harness for launching coding-agent CLIs.
 
-Exports the :class:`Sandbox` protocol, the :class:`LocalSandbox` and
-:class:`E2BSandbox` implementations, and :class:`ClaudeCodeHarness` which drives
-the Claude Code CLI against the trajectory-capturing adapter.
+Exports :class:`ClaudeCodeHarness`, which drives the Claude Code CLI against
+the trajectory-capturing adapter (running claude directly via subprocess).
 """
 
 from __future__ import annotations
 
-from .claude_code import ClaudeCodeHarness, E2BSandbox, LocalSandbox, Sandbox
+from .claude_code import ClaudeCodeHarness
 
-__all__ = ["Sandbox", "LocalSandbox", "E2BSandbox", "ClaudeCodeHarness"]
+__all__ = ["ClaudeCodeHarness"]

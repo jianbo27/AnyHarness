@@ -61,9 +61,17 @@ logger = logging.getLogger("anyharness.cli")
 
 
 class Config:
-    """Run configuration, all sourced from environment variables."""
+    """Run configuration, all sourced from environment variables.
+
+    The single source of truth: global fields are flat attributes; per-upstream-
+    mode settings are grouped under ``self.<mode>`` (SimpleNamespace) read once at
+    construction. The adapter reads ``self.config.<mode>.*`` at request time
+    rather than re-reading ``os.environ``.
+    """
 
     def __init__(self) -> None:
+        from types import SimpleNamespace
+
         self.upstream_mode = os.environ.get("UPSTREAM_MODE", "sglang").strip().lower()
         if self.upstream_mode not in ("sglang", "messages", "chat", "responses", "tinker", "completions"):
             raise ValueError(
@@ -73,7 +81,6 @@ class Config:
 
         self.model_path = os.environ.get("MODEL_PATH") or None
         self.sglang_url = os.environ.get("SLIME_SGLANG_URL") or None
-        self.messages_upstream_url = os.environ.get("SLIME_MESSAGES_UPSTREAM_URL") or None
         self.adapter_port = int(os.environ.get("ADAPTER_PORT", "18080"))
         self.claude_model = os.environ.get("CLAUDE_MODEL", "slime-actor")
         self.prompt = os.environ.get("PROMPT", "")
@@ -86,6 +93,45 @@ class Config:
             "FORK_THRESHOLD_TOKENS"
         ) else None
 
+        # per-mode settings, read once (values are constant within a run)
+        self.messages = SimpleNamespace(
+            upstream_url=os.environ.get("SLIME_MESSAGES_UPSTREAM_URL") or None,
+            model=os.environ.get("SLIME_MESSAGES_MODEL") or None,
+        )
+        self.chat = SimpleNamespace(
+            base_url=os.environ.get("SLIME_CHAT_BASE_URL") or None,
+            api_key=os.environ.get("SLIME_CHAT_API_KEY") or None,
+            model=os.environ.get("SLIME_CHAT_MODEL") or None,
+            args_as_dict=os.environ.get("SLIME_CHAT_ARGS_AS_DICT", "") == "1",
+            logprobs=os.environ.get("SLIME_CHAT_LOGPROBS") == "1",
+            top_logprobs=int(os.environ.get("SLIME_CHAT_TOP_LOGPROBS", "0") or "0"),
+        )
+        self.responses = SimpleNamespace(
+            base_url=os.environ.get("SLIME_RESPONSES_BASE_URL") or None,
+            api_key=os.environ.get("SLIME_RESPONSES_API_KEY") or None,
+            model=os.environ.get("SLIME_RESPONSES_MODEL") or None,
+            logprobs=os.environ.get("SLIME_RESPONSES_LOGPROBS") == "1",
+            top_logprobs=int(os.environ.get("SLIME_RESPONSES_TOP_LOGPROBS", "0") or "0"),
+        )
+        self.completions = SimpleNamespace(
+            base_url=os.environ.get("SLIME_COMPLETIONS_BASE_URL") or None,
+            api_key=os.environ.get("SLIME_COMPLETIONS_API_KEY") or None,
+            model=os.environ.get("SLIME_COMPLETIONS_MODEL") or None,
+            logprobs=os.environ.get("SLIME_COMPLETIONS_LOGPROBS") == "1",
+            top_logprobs=int(os.environ.get("SLIME_COMPLETIONS_TOP_LOGPROBS", "0") or "0"),
+        )
+        self.tinker = SimpleNamespace(
+            base_url=os.environ.get("TINKER_BASE_URL") or None,
+            api_key=os.environ.get("TINKER_API_KEY") or None,
+            model_id=os.environ.get("TINKER_MODEL_ID") or None,
+            base_model=os.environ.get("TINKER_BASE_MODEL") or None,
+            logprobs=os.environ.get("TINKER_LOGPROBS", "1") != "0",
+            future_timeout=float(os.environ.get("TINKER_FUTURE_TIMEOUT", "900") or "900"),
+        )
+        self.sglang = SimpleNamespace(
+            top_logprobs=int(os.environ.get("SLIME_TOP_LOGPROBS", "0") or "0"),
+        )
+
     def validate(self) -> None:
         if self.upstream_mode == "sglang":
             if not self.model_path:
@@ -93,38 +139,38 @@ class Config:
             if not self.sglang_url:
                 raise ValueError("SLIME_SGLANG_URL is required in sglang mode")
         elif self.upstream_mode == "messages":
-            if not self.messages_upstream_url:
+            if not self.messages.upstream_url:
                 raise ValueError("SLIME_MESSAGES_UPSTREAM_URL is required in messages mode")
         elif self.upstream_mode == "responses":
-            if not os.environ.get("SLIME_RESPONSES_BASE_URL"):
+            if not self.responses.base_url:
                 raise ValueError("SLIME_RESPONSES_BASE_URL is required in responses mode")
         elif self.upstream_mode == "tinker":
             # tinker renders the chat template locally and sends token ids, so the
             # tokenizer is as load-bearing here as in sglang mode.
             if not self.model_path:
                 raise ValueError("MODEL_PATH is required in tinker mode (HF tokenizer path)")
-            if not os.environ.get("TINKER_BASE_URL"):
+            if not self.tinker.base_url:
                 raise ValueError("TINKER_BASE_URL is required in tinker mode")
-            if not (os.environ.get("TINKER_MODEL_ID") or os.environ.get("TINKER_BASE_MODEL")):
+            if not (self.tinker.model_id or self.tinker.base_model):
                 raise ValueError(
                     "tinker mode needs TINKER_MODEL_ID (a specific training step) or "
                     "TINKER_BASE_MODEL (the served base model)"
                 )
         elif self.upstream_mode == "completions":
-            if not os.environ.get("SLIME_COMPLETIONS_BASE_URL"):
+            if not self.completions.base_url:
                 raise ValueError("SLIME_COMPLETIONS_BASE_URL is required in completions mode")
         else:  # chat
-            if not os.environ.get("SLIME_CHAT_BASE_URL"):
+            if not self.chat.base_url:
                 raise ValueError("SLIME_CHAT_BASE_URL is required in chat mode")
         # chat mode gets token ids from the upstream (vLLM return_token_ids); without
         # a tokenizer we cannot even render, and logprobs would be silently dropped —
         # a bad surprise to discover after a training run, so fail fast instead.
-        if self.upstream_mode == "chat" and os.environ.get("SLIME_CHAT_LOGPROBS") == "1" and not self.model_path:
+        if self.upstream_mode == "chat" and self.chat.logprobs and not self.model_path:
             raise ValueError(
                 "chat mode with SLIME_CHAT_LOGPROBS=1 requires MODEL_PATH; unset it "
                 "for message-level SFT only"
             )
-        if self.upstream_mode == "responses" and os.environ.get("SLIME_RESPONSES_LOGPROBS") == "1":
+        if self.upstream_mode == "responses" and self.responses.logprobs:
             raise ValueError(
                 "responses mode cannot capture logprobs token-in-token-out: the "
                 "Responses API exposes no token ids. Use UPSTREAM_MODE=tinker or "
@@ -254,6 +300,7 @@ def build_adapter(cfg: Config, tokenizer: Any) -> Any:
     return AnthropicAdapter(
         tokenizer=tokenizer,
         sglang_url=cfg.sglang_url,
+        config=cfg,
         tool_parser=cfg.tool_parser,
         reasoning_parser=cfg.reasoning_parser,
         fork_threshold_tokens=cfg.fork_threshold_tokens,

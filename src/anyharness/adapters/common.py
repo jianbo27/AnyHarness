@@ -234,7 +234,7 @@ class SglangUpstream(_DelegatingUpstream):
         turn, top_k = await call_sglang_generate(
             prompt_ids, session, body, adapter=self._a, session_id=session_id
         )
-        k = int(os.environ.get("SLIME_TOP_LOGPROBS", "0") or "0") or None
+        k = self._a.config.sglang.top_logprobs or None
         return SamplingResult(turn=turn, top_logprobs=_sglang_topk_to_typed(top_k, k or 0))
 
 
@@ -279,7 +279,7 @@ class CompletionsUpstream(_DelegatingUpstream):
         turn, top_k = await call_completions(
             prompt_ids, session, body, adapter=self._a, session_id=session_id
         )
-        k = int(os.environ.get("SLIME_COMPLETIONS_TOP_LOGPROBS", "0") or "0") or None
+        k = self._a.config.completions.top_logprobs or None
         return SamplingResult(
             turn=turn,
             top_logprobs=_completions_topk_to_typed(top_k, k or 0, self._a.tokenizer),
@@ -691,6 +691,7 @@ class BaseAdapter:
         *,
         tokenizer,
         sglang_url,
+        config=None,
         tool_parser=None,
         reasoning_parser=None,
         max_turns_per_sid: int | None = None,
@@ -699,9 +700,16 @@ class BaseAdapter:
     ) -> None:
         self.tokenizer = tokenizer
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
+        # The single source of truth for all run settings. Defaults to a Config()
+        # built from the current env so direct construction (tests, probes) works
+        # without passing one; the CLI passes the validated Config it built.
+        if config is None:
+            from anyharness.cli import Config
+            config = Config()
+        self.config = config
         # upstream backend: "sglang" (default) POSTs /generate with return_logprob;
         # "messages" forwards the raw /v1/messages body to an arbitrary messages API.
-        mode = os.environ.get("UPSTREAM_MODE", "sglang").strip().lower() or "sglang"
+        mode = config.upstream_mode
         if mode not in ("sglang", "messages", "chat", "responses", "tinker", "completions"):
             raise ValueError(
                 f"UPSTREAM_MODE={mode!r} must be 'sglang', 'messages', 'chat', "
@@ -789,7 +797,7 @@ class BaseAdapter:
         """The base URL for the completions upstream (SLIME_COMPLETIONS_BASE_URL),
         normalized like sglang_url. Empty string when unset (falsy, so
         _tokenize_messages_server falls back to local render)."""
-        url = os.environ.get("SLIME_COMPLETIONS_BASE_URL")
+        url = self.config.completions.base_url or ""
         return url.rstrip("/") if isinstance(url, str) else ""
 
     async def _tokenize_messages_server(
@@ -890,7 +898,7 @@ class BaseAdapter:
 
         msgs, system = hub_to_anthropic_messages(translated or [])
         out: dict[str, Any] = {
-            "model": os.environ.get("SLIME_MESSAGES_MODEL") or body.get("model") or "slime-actor",
+            "model": self.config.messages.model or body.get("model") or "slime-actor",
             "messages": msgs,
             "max_tokens": int(
                 body.get("max_tokens") or body.get("max_output_tokens") or 4096
@@ -933,7 +941,7 @@ class BaseAdapter:
         (acceptable for message-level SFT).
         """
         logger = self.logger
-        upstream = os.environ.get("SLIME_MESSAGES_UPSTREAM_URL", "").strip()
+        upstream = (self.config.messages.upstream_url or "").strip()
         if not upstream:
             raise RuntimeError(
                 "UPSTREAM_MODE=messages requires SLIME_MESSAGES_UPSTREAM_URL to be set"
@@ -1142,15 +1150,16 @@ class BaseAdapter:
         """
         from anyharness.adapters.anthropic import chat_response_to_blocks
 
-        base_url = os.environ.get("SLIME_CHAT_BASE_URL") or ""
+        cfg = self.config.chat
+        base_url = cfg.base_url or ""
         base_url = base_url.rstrip("/")
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
-        api_key = os.environ.get("SLIME_CHAT_API_KEY") or self._inbound_auth.get("authorization") or ""
+        api_key = cfg.api_key or self._inbound_auth.get("authorization") or ""
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
-        model = os.environ.get("SLIME_CHAT_MODEL") or "gpt-4o"
-        args_as_dict = os.environ.get("SLIME_CHAT_ARGS_AS_DICT", "") == "1"
+        model = cfg.model or "gpt-4o"
+        args_as_dict = cfg.args_as_dict
         wire_messages = translated if args_as_dict else _stringify_tool_call_args(translated)
         # vLLM 0.26 requires every tool_call to carry an `id` (and the following
         # tool message a matching `tool_call_id`). The tree's tool_call_dict drops
@@ -1168,10 +1177,10 @@ class BaseAdapter:
             payload["tools"] = tools_schema
         if body.get("max_tokens"):
             payload["max_tokens"] = int(body["max_tokens"])
-        want_logprobs = os.environ.get("SLIME_CHAT_LOGPROBS") == "1"
+        want_logprobs = cfg.logprobs
         if want_logprobs:
             payload["logprobs"] = True
-            top_k = int(os.environ.get("SLIME_CHAT_TOP_LOGPROBS", "0") or "0")
+            top_k = cfg.top_logprobs
             if top_k > 0:
                 payload["top_logprobs"] = top_k
         payload["return_token_ids"] = True  # top-level, the only place vLLM reads it
@@ -1253,14 +1262,15 @@ class BaseAdapter:
 
         from anyharness.adapters.anthropic import chat_response_to_blocks
 
-        base_url = os.environ.get("SLIME_CHAT_BASE_URL") or ""
+        cfg = self.config.chat
+        base_url = cfg.base_url or ""
         # litellm appends /chat/completions to api_base, so it must end with /v1.
         # If the caller gave a bare origin, append /v1; if already /v1, keep it.
         base_url = base_url.rstrip("/")
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
-        model = os.environ.get("SLIME_CHAT_MODEL") or "gpt-4o"
-        api_key = os.environ.get("SLIME_CHAT_API_KEY") or self._inbound_auth.get("authorization") or ""
+        model = cfg.model or "gpt-4o"
+        api_key = cfg.api_key or self._inbound_auth.get("authorization") or ""
         # strip "Bearer " prefix if we forwarded the raw Authorization header
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
@@ -1273,7 +1283,7 @@ class BaseAdapter:
         # tree stores dict args (HF shape), so normalize to a JSON string for the
         # wire unless the caller opts out via SLIME_CHAT_ARGS_AS_DICT=1. litellm
         # does NOT re-serialize pre-existing tool_calls on the request, so we must.
-        args_as_dict = os.environ.get("SLIME_CHAT_ARGS_AS_DICT", "") == "1"
+        args_as_dict = cfg.args_as_dict
         wire_messages = translated if args_as_dict else _stringify_tool_call_args(translated)
 
         # litellm routes to an OpenAI-compatible endpoint via "openai/<model>".
@@ -1297,9 +1307,9 @@ class BaseAdapter:
         # Request logprobs from the chat upstream (vLLM + SGLang /v1/chat/completions
         # both support logprobs=True + top_logprobs). Disabled by default; enable via
         # SLIME_CHAT_LOGPROBS=1 (sets logprobs=True) + SLIME_CHAT_TOP_LOGPROBS=N (top-k).
-        if os.environ.get("SLIME_CHAT_LOGPROBS") == "1":
+        if cfg.logprobs:
             kwargs["logprobs"] = True
-            top_k = int(os.environ.get("SLIME_CHAT_TOP_LOGPROBS", "0") or "0")
+            top_k = cfg.top_logprobs
             if top_k > 0:
                 kwargs["top_logprobs"] = top_k
             # Ask the server for the token ids it sampled (vLLM >= 0.10.2). This is
@@ -1334,7 +1344,7 @@ class BaseAdapter:
         # logprob only (sufficient for GRPO; top-k is in the response object if needed).
         output_log_probs: list[float] = []
         upstream_ids: list[int] | None = None
-        if os.environ.get("SLIME_CHAT_LOGPROBS") == "1":
+        if cfg.logprobs:
             try:
                 choice = response.choices[0]
                 lp = getattr(choice, "logprobs", None)
@@ -1470,9 +1480,10 @@ class BaseAdapter:
 
         from anyharness.adapters.anthropic import responses_output_to_blocks
 
-        base_url = os.environ.get("SLIME_RESPONSES_BASE_URL") or ""
-        model = os.environ.get("SLIME_RESPONSES_MODEL") or "gpt-4o"
-        api_key = os.environ.get("SLIME_RESPONSES_API_KEY") or self._inbound_auth.get("authorization") or ""
+        cfg = self.config.responses
+        base_url = cfg.base_url or ""
+        model = cfg.model or "gpt-4o"
+        api_key = cfg.api_key or self._inbound_auth.get("authorization") or ""
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
         if not base_url:
@@ -1480,10 +1491,10 @@ class BaseAdapter:
 
         # Responses API uses `input` (messages or string) instead of `messages`.
         include = []
-        want_logprobs = os.environ.get("SLIME_RESPONSES_LOGPROBS") == "1"
+        want_logprobs = cfg.logprobs
         if want_logprobs:
             include.append("message.output_text.logprobs")
-        top_k = int(os.environ.get("SLIME_RESPONSES_TOP_LOGPROBS", "0") or "0")
+        top_k = cfg.top_logprobs
 
         kwargs: dict[str, Any] = {
             "model": f"openai/{model}",
@@ -2077,9 +2088,10 @@ async def call_sglang_generate(
     rid = uuid.uuid4().hex
     headers = {"X-SMG-Routing-Key": session_id} if session_id and session_id != "default" else None
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
-    # top-k logprobs: env SLIME_TOP_LOGPROBS=N requests the top-N alternative
-    # tokens per position from sglang (output_top_logprobs in meta_info).
-    top_logprobs_num = int(os.environ.get("SLIME_TOP_LOGPROBS", "0") or "0")
+    # top-k logprobs: SLIME_TOP_LOGPROBS=N requests the top-N alternative tokens
+    # per position from sglang (output_top_logprobs in meta_info). Read from the
+    # centralized config (read once at construction), not per request.
+    top_logprobs_num = adapter.config.sglang.top_logprobs
     try:
         async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
             f"{sglang_url}/generate",
@@ -2150,15 +2162,16 @@ async def call_completions(
     float]]`` here, not the sglang list-of-pairs shape.
     """
     logger = adapter.logger
-    base_url = (os.environ.get("SLIME_COMPLETIONS_BASE_URL") or "").rstrip("/")
+    cfg = adapter.config.completions
+    base_url = (cfg.base_url or "").rstrip("/")
     if not base_url:
         raise RuntimeError("UPSTREAM_MODE=completions requires SLIME_COMPLETIONS_BASE_URL")
     if not base_url.endswith("/v1"):
         base_url = base_url + "/v1"
-    api_key = os.environ.get("SLIME_COMPLETIONS_API_KEY") or adapter._inbound_auth.get("authorization") or ""
+    api_key = cfg.api_key or adapter._inbound_auth.get("authorization") or ""
     if api_key.lower().startswith("bearer "):
         api_key = api_key[7:]
-    model = os.environ.get("SLIME_COMPLETIONS_MODEL") or "qwen3-9b"
+    model = cfg.model or "qwen3-9b"
 
     sp = _sampling_params(session, body, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
     max_tokens = int(sp.get("max_new_tokens", 4096))
@@ -2175,8 +2188,8 @@ async def call_completions(
             return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
         max_tokens = min(max_tokens, remaining_context)
 
-    want_logprobs = os.environ.get("SLIME_COMPLETIONS_LOGPROBS") == "1"
-    top_k = int(os.environ.get("SLIME_COMPLETIONS_TOP_LOGPROBS", "0") or "0")
+    want_logprobs = cfg.logprobs
+    top_k = cfg.top_logprobs
 
     # Input-side TITO: prompt is a raw token-id array; vLLM uses these ids
     # verbatim (verified: prompt_token_ids echoes the input). The server never
@@ -2263,7 +2276,7 @@ def _warn_if_tokenizer_mismatched(adapter: BaseAdapter, session_id: str | None) 
     mistake for a bad checkpoint. Only a heuristic (the served name is free-form),
     so this warns rather than raises.
     """
-    served = os.environ.get("TINKER_BASE_MODEL") or ""
+    served = adapter.config.tinker.base_model or ""
     tok = getattr(adapter, "tokenizer", None)
     local = str(getattr(tok, "name_or_path", "") or "")
     if not served or not local:
@@ -2323,8 +2336,9 @@ async def call_tinker_sample(
     tests can monkeypatch it, matching :func:`call_sglang_generate`.
     """
     logger = adapter.logger
-    base = (os.environ.get("TINKER_BASE_URL") or "").rstrip("/")
-    api_key = os.environ.get("TINKER_API_KEY") or ""
+    cfg = adapter.config.tinker
+    base = (cfg.base_url or "").rstrip("/")
+    api_key = cfg.api_key or ""
     sp = _tinker_sampling_params(session, body, adapter=adapter)
     _warn_if_tokenizer_mismatched(adapter, session_id)
 
@@ -2344,15 +2358,15 @@ async def call_tinker_sample(
         "sampling_params": sp,
     }
     # model_id selects a specific training step; base_model uses the served base.
-    if os.environ.get("TINKER_MODEL_ID"):
-        payload["model_id"] = os.environ["TINKER_MODEL_ID"]
+    if cfg.model_id:
+        payload["model_id"] = cfg.model_id
     else:
-        payload["base_model"] = os.environ.get("TINKER_BASE_MODEL") or ""
+        payload["base_model"] = cfg.base_model or ""
     # Verified against a live Mint gateway: prompt_logprobs also gates the
     # *sampled* logprobs — with it false, sequences[].logprobs comes back empty.
     # Since token-level logprobs are the whole reason to use this mode, default
     # it on; TINKER_LOGPROBS=0 opts out for message-level-only runs.
-    if os.environ.get("TINKER_LOGPROBS", "1") != "0":
+    if cfg.logprobs:
         payload.update(prompt_logprobs=True, include_prompt_logprobs=True)
 
     headers = {"Content-Type": "application/json"}
@@ -2416,7 +2430,7 @@ async def _tinker_retrieve_future(
     The endpoint returns the completed payload directly; a reply without
     ``sequences`` means "not ready yet", so back off and retry until the deadline.
     """
-    poll_timeout = float(os.environ.get("TINKER_FUTURE_TIMEOUT", "900") or "900")
+    poll_timeout = adapter.config.tinker.future_timeout
     delay, waited = 0.5, 0.0
     while True:
         async with sess.post(

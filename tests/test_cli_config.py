@@ -1,0 +1,259 @@
+"""Tests for cli.py Config.validate + load_tokenizer (no claude binary needed).
+
+Per-mode env requirements + tokenizer-load selection, the way test_tinker_upstream
+already tests the tinker branch.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+ALL_MODE_ENV = (
+    "UPSTREAM_MODE", "MODEL_PATH", "SLIME_SGLANG_URL", "SLIME_MESSAGES_UPSTREAM_URL",
+    "SLIME_CHAT_BASE_URL", "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS",
+    "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_LOGPROBS",
+    "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_LOGPROBS", "SLIME_COMPLETIONS_TOP_LOGPROBS",
+    "TINKER_BASE_URL", "TINKER_API_KEY", "TINKER_BASE_MODEL", "TINKER_MODEL_ID",
+    "TINKER_LOGPROBS", "PROMPT",
+)
+
+
+def _saved_env():
+    return {k: os.environ.get(k) for k in ALL_MODE_ENV}
+
+
+def _restore(saved):
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def _set_mode(mode, **extra):
+    os.environ.update(UPSTREAM_MODE=mode, PROMPT="do a thing", **extra)
+
+
+# --------------------------------------------------------------------------- #
+# Config.validate per mode
+# --------------------------------------------------------------------------- #
+
+
+def test_invalid_mode_rejected():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("bogus")
+    try:
+        with pytest.raises(ValueError, match="UPSTREAM_MODE"):
+            Config()
+    finally:
+        _restore(saved)
+
+
+def test_sglang_requires_model_path_and_url():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("sglang")
+    os.environ.pop("MODEL_PATH", None); os.environ.pop("SLIME_SGLANG_URL", None)
+    try:
+        with pytest.raises(ValueError, match="MODEL_PATH"):
+            Config().validate()
+        os.environ["MODEL_PATH"] = "/fake/m"
+        with pytest.raises(ValueError, match="SLIME_SGLANG_URL"):
+            Config().validate()
+        os.environ["SLIME_SGLANG_URL"] = "http://x:30000"
+        Config().validate()  # now OK
+    finally:
+        _restore(saved)
+
+
+def test_messages_requires_upstream_url():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("messages")
+    os.environ.pop("SLIME_MESSAGES_UPSTREAM_URL", None)
+    try:
+        with pytest.raises(ValueError, match="SLIME_MESSAGES_UPSTREAM_URL"):
+            Config().validate()
+        os.environ["SLIME_MESSAGES_UPSTREAM_URL"] = "http://upstream"
+        Config().validate()
+    finally:
+        _restore(saved)
+
+
+def test_chat_requires_base_url():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("chat")
+    os.environ.pop("SLIME_CHAT_BASE_URL", None)
+    try:
+        with pytest.raises(ValueError, match="SLIME_CHAT_BASE_URL"):
+            Config().validate()
+        os.environ["SLIME_CHAT_BASE_URL"] = "http://x/v1"
+        Config().validate()
+    finally:
+        _restore(saved)
+
+
+def test_chat_logprobs_needs_model_path():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("chat", SLIME_CHAT_BASE_URL="http://x/v1", SLIME_CHAT_LOGPROBS="1")
+    os.environ.pop("MODEL_PATH", None)
+    try:
+        with pytest.raises(ValueError, match="MODEL_PATH"):
+            Config().validate()
+        os.environ["MODEL_PATH"] = "/m"
+        Config().validate()
+    finally:
+        _restore(saved)
+
+
+def test_responses_requires_base_url_and_rejects_logprobs():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("responses")
+    os.environ.pop("SLIME_RESPONSES_BASE_URL", None)
+    try:
+        with pytest.raises(ValueError, match="SLIME_RESPONSES_BASE_URL"):
+            Config().validate()
+        os.environ["SLIME_RESPONSES_BASE_URL"] = "http://x/v1"
+        Config().validate()
+        os.environ["SLIME_RESPONSES_LOGPROBS"] = "1"
+        with pytest.raises(ValueError, match="responses mode cannot capture logprobs"):
+            Config().validate()
+    finally:
+        _restore(saved)
+
+
+def test_tinker_requires_model_path_and_url_and_model():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("tinker")
+    os.environ.pop("MODEL_PATH", None); os.environ.pop("TINKER_BASE_URL", None)
+    os.environ.pop("TINKER_BASE_MODEL", None); os.environ.pop("TINKER_MODEL_ID", None)
+    try:
+        with pytest.raises(ValueError, match="MODEL_PATH"):
+            Config().validate()
+        os.environ["MODEL_PATH"] = "/m"
+        with pytest.raises(ValueError, match="TINKER_BASE_URL"):
+            Config().validate()
+        os.environ["TINKER_BASE_URL"] = "http://x"
+        with pytest.raises(ValueError, match="TINKER_MODEL_ID"):
+            Config().validate()
+        os.environ["TINKER_BASE_MODEL"] = "Qwen/X"
+        Config().validate()
+    finally:
+        _restore(saved)
+
+
+def test_completions_requires_base_url_and_accepts_no_model():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("completions")
+    os.environ.pop("SLIME_COMPLETIONS_BASE_URL", None); os.environ.pop("MODEL_PATH", None)
+    try:
+        with pytest.raises(ValueError, match="SLIME_COMPLETIONS_BASE_URL"):
+            Config().validate()
+        os.environ["SLIME_COMPLETIONS_BASE_URL"] = "http://x:30001"
+        Config().validate()  # no MODEL_PATH needed
+    finally:
+        _restore(saved)
+
+
+def test_prompt_required():
+    from anyharness.cli import Config
+    saved = _saved_env()
+    _set_mode("sglang", MODEL_PATH="/m", SLIME_SGLANG_URL="http://x")
+    os.environ.pop("PROMPT", None)
+    try:
+        with pytest.raises(ValueError, match="PROMPT"):
+            Config().validate()
+    finally:
+        _restore(saved)
+
+
+# --------------------------------------------------------------------------- #
+# load_tokenizer per mode
+# --------------------------------------------------------------------------- #
+
+
+def test_load_tokenizer_returns_none_for_messages():
+    from anyharness.cli import Config, load_tokenizer
+    saved = _saved_env()
+    _set_mode("messages", SLIME_MESSAGES_UPSTREAM_URL="http://x")
+    try:
+        assert load_tokenizer(Config()) is None
+    finally:
+        _restore(saved)
+
+
+def test_load_tokenizer_optional_for_chat_without_model_path():
+    from anyharness.cli import Config, load_tokenizer
+    saved = _saved_env()
+    _set_mode("chat", SLIME_CHAT_BASE_URL="http://x/v1")
+    os.environ.pop("MODEL_PATH", None)
+    try:
+        assert load_tokenizer(Config()) is None
+    finally:
+        _restore(saved)
+
+
+def test_load_tokenizer_optional_for_completions_without_model_path():
+    from anyharness.cli import Config, load_tokenizer
+    saved = _saved_env()
+    _set_mode("completions", SLIME_COMPLETIONS_BASE_URL="http://x")
+    os.environ.pop("MODEL_PATH", None)
+    try:
+        assert load_tokenizer(Config()) is None
+    finally:
+        _restore(saved)
+
+
+def test_load_tokenizer_loads_for_sglang(monkeypatch):
+    from anyharness.cli import Config, load_tokenizer
+    saved = _saved_env()
+    _set_mode("sglang", MODEL_PATH="/fake/m", SLIME_SGLANG_URL="http://x")
+    loaded = []
+    import anyharness.cli as cli
+    fake_tok = object()
+
+    class _FakeAuto:
+        @staticmethod
+        def from_pretrained(path, trust_remote_code=True):
+            loaded.append(path)
+            return fake_tok
+    monkeypatch.setattr(cli, "AutoTokenizer", None, raising=False)
+    # the import is local inside load_tokenizer; patch transformers.AutoTokenizer
+    import transformers
+    monkeypatch.setattr(transformers, "AutoTokenizer", _FakeAuto)
+    try:
+        tok = load_tokenizer(Config())
+        assert tok is fake_tok
+        assert loaded == ["/fake/m"]
+    finally:
+        _restore(saved)
+
+
+def test_load_tokenizer_loads_for_tinker(monkeypatch):
+    from anyharness.cli import Config, load_tokenizer
+    saved = _saved_env()
+    _set_mode("tinker", MODEL_PATH="/fake/t", TINKER_BASE_URL="http://x",
+              TINKER_BASE_MODEL="Q/X")
+    import transformers
+    fake_tok = object()
+    class _FakeAuto:
+        @staticmethod
+        def from_pretrained(path, trust_remote_code=True):
+            return fake_tok
+    monkeypatch.setattr(transformers, "AutoTokenizer", _FakeAuto)
+    try:
+        assert load_tokenizer(Config()) is fake_tok
+    finally:
+        _restore(saved)

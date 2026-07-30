@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from anyharness.adapters import (  # noqa: E402
     _tools_to_chat_tools,
+    _translate_messages,
     chat_response_to_blocks,
     chat_tools_to_anthropic_tools,
     hub_to_anthropic_messages,
@@ -227,3 +228,79 @@ def test_responses_output_to_blocks_top_level_reasoning():
         {"type": "reasoning", "summary": [{"type": "summary_text", "text": "think"}]}]}
     blocks, _ = responses_output_to_blocks(_AttrView(resp))
     assert blocks == [{"type": "thinking", "thinking": "think"}]
+
+
+# --------------------------------------------------------------------------- #
+# _translate_messages — uncovered branches (multi tool_use, thinking+sig,
+# tool_result replay, string/bare content)
+# --------------------------------------------------------------------------- #
+
+
+def test_translate_messages_multiple_tool_use_in_one_assistant():
+    """Two tool_use blocks in one assistant turn both fold into tool_calls."""
+    out = _translate_messages(
+        [{"role": "assistant", "content": [
+            {"type": "tool_use", "name": "read", "input": {"path": "a"}},
+            {"type": "tool_use", "name": "bash", "input": {"cmd": "ls"}},
+        ]}],
+        system=None,
+    )
+    asst = out[0]
+    assert asst["role"] == "assistant"
+    assert len(asst["tool_calls"]) == 2
+    assert asst["tool_calls"][0]["function"]["name"] == "read"
+    assert asst["tool_calls"][1]["function"]["name"] == "bash"
+
+
+def test_translate_messages_thinking_and_signature_carried():
+    """A thinking block + signature survive into reasoning_content + thinking_signature."""
+    out = _translate_messages(
+        [{"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "ponder", "signature": "SIG"},
+            {"type": "text", "text": "answer"},
+        ]}],
+        system=None,
+    )
+    asst = out[0]
+    assert asst["reasoning_content"] == "ponder"
+    assert asst["thinking_signature"] == "SIG"
+    assert asst["content"] == "answer"
+
+
+def test_translate_messages_tool_result_wraps_as_toolmessage():
+    """A user tool_result block becomes a role:tool ToolMessage (content excluded from ==)."""
+    from anyharness.adapters import ToolMessage
+    out = _translate_messages(
+        [{"role": "user", "content": [
+            {"type": "tool_result", "content": "the file contents"},
+        ]}],
+        system=None,
+    )
+    assert isinstance(out[0], ToolMessage)
+    assert out[0]["role"] == "tool"
+    assert out[0]["content"] == "the file contents"
+
+
+def test_translate_messages_user_string_content():
+    """A user message with string content (not a block list) is flattened."""
+    out = _translate_messages([{"role": "user", "content": "hello"}], system=None)
+    assert out == [{"role": "user", "content": "hello"}]
+
+
+def test_translate_messages_system_prepended():
+    """A top-level system string becomes the first translated message."""
+    out = _translate_messages([{"role": "user", "content": "hi"}], system="be brief")
+    assert out[0] == {"role": "system", "content": "be brief"}
+    assert out[1] == {"role": "user", "content": "hi"}
+
+
+def test_translate_messages_assistant_string_content():
+    """An assistant with string content (no blocks) is flattened to text."""
+    out = _translate_messages([{"role": "assistant", "content": "ok"}], system=None)
+    assert out == [{"role": "assistant", "content": "ok"}]
+
+
+def test_translate_messages_skips_non_dict():
+    """A non-dict entry in the message list is skipped, not crashed."""
+    out = _translate_messages(["garbage", {"role": "user", "content": "hi"}], system=None)
+    assert out == [{"role": "user", "content": "hi"}]

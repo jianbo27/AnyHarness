@@ -352,6 +352,75 @@ def _completions_topk_to_typed(
     return TopkLogprobs(token_ids=token_ids, logprobs=logprobs)
 
 
+# ===========================================================================
+# Downstream (inbound) wire-format abstraction
+# ===========================================================================
+
+
+@runtime_checkable
+class DownstreamFormat(Protocol):
+    """A downstream (inbound) wire format behind the shared _run_turn pipeline.
+
+    The mirror of :class:`SamplingUpstream` on the inbound side: each format
+    (Anthropic messages / OpenAI chat-completions / OpenAI Responses) owns its
+    ``translate`` (wire body -> hub-format messages + tools) and ``respond``
+    (hub reply -> wire response) logic. ``_run_turn`` calls these two methods and
+    never branches on a format string. Adding a downstream format = add a class
+    + route wiring, no edit to the shared pipeline body.
+    """
+
+    def translate(self, body: dict) -> tuple[list[dict], list[dict] | None]: ...
+
+    async def respond(
+        self, request: "web.Request", body: dict, reply: "Reply",
+        in_tok: int, out_tok: int, stream: bool,
+    ) -> "web.StreamResponse": ...
+
+
+class _DelegatingDownstream:
+    """Base for the downstream impls: holds the adapter and delegates to its
+    existing translate/respond hooks (the messages format keeps them on the
+    adapter subclass; chat/responses carry their own). Mirrors
+    :class:`_DelegatingUpstream`."""
+
+    def __init__(self, adapter: "BaseAdapter") -> None:
+        self._a = adapter
+
+
+class MessagesDownstream(_DelegatingDownstream):
+    """Anthropic ``/v1/messages``: the adapter's own hooks (``_translate``,
+    ``_build_reply``, ``_respond``) already speak this format, so delegate."""
+
+    def translate(self, body):
+        return self._a._translate(body)
+
+    async def respond(self, request, body, reply, in_tok, out_tok, stream):
+        return await self._a._respond(request, body, reply, in_tok, out_tok, stream)
+
+
+class ChatDownstream(_DelegatingDownstream):
+    """OpenAI ``/v1/chat/completions``: translate/respond bodies live on the
+    adapter (``_translate_chat`` / ``_respond_chat``); delegate there so a
+    future move of the body into this class is a verbatim cut, not a rewrite."""
+
+    def translate(self, body):
+        return self._a._translate_chat(body)
+
+    async def respond(self, request, body, reply, in_tok, out_tok, stream):
+        return await self._a._respond_chat(request, body, reply, in_tok, out_tok, stream)
+
+
+class ResponsesDownstream(_DelegatingDownstream):
+    """OpenAI ``/v1/responses``: translate/respond via ``_translate_responses``
+    / ``_respond_responses`` on the adapter."""
+
+    def translate(self, body):
+        return self._a._translate_responses(body)
+
+    async def respond(self, request, body, reply, in_tok, out_tok, stream):
+        return await self._a._respond_responses(request, body, reply, in_tok, out_tok, stream)
+
+
 def _render_token_ids(
     messages: list[dict],
     tokenizer,
@@ -643,6 +712,12 @@ class BaseAdapter:
         # the single place a mode string is read to pick an implementation — every
         # later dispatch is through self.upstream.sample(...) / .message_level.
         self.upstream = self._build_upstream(mode)
+        # The three inbound (downstream) wire formats, built once: per-route
+        # selection (the route handler passes the right one into _run_turn) so
+        # the shared pipeline never branches on a downstream_format string.
+        self.messages_downstream = MessagesDownstream(self)
+        self.chat_downstream = ChatDownstream(self)
+        self.responses_downstream = ResponsesDownstream(self)
         self.tool_parser = tool_parser
         self.reasoning_parser = reasoning_parser
         self.store: dict[str, Any] = {}
@@ -1776,16 +1851,18 @@ class BaseAdapter:
         except Exception:
             self.logger.exception("debug_callback failed (sid=%s)", sid)
 
-    async def _run_turn(self, request: web.Request, *, downstream_format: str = "messages") -> web.StreamResponse:
+    async def _run_turn(self, request: web.Request, *, downstream: DownstreamFormat | None = None) -> web.StreamResponse:
         """One full agent turn: translate -> sglang -> parse -> append -> respond.
 
-        The wire-specific steps are delegated to the subclass hooks; the rest
-        (sid resolution, closed/cap guards, inflight tracking, record_turn) is
-        shared across protocols.
-
-        ``downstream_format`` selects the request/response wire shape: "messages"
-        (Anthropic /v1/messages, the default) or "chat" (OpenAI /v1/chat/completions).
+        The wire-specific steps are delegated to ``downstream`` (a
+        :class:`DownstreamFormat` object carrying the format's translate +
+        respond logic); the rest (sid resolution, closed/cap guards, inflight
+        tracking, record_turn) is shared across protocols. The route handler
+        passes the right downstream object in; the pipeline never branches on a
+        format string.
         """
+        if downstream is None:
+            downstream = self.messages_downstream
         body = await request.json()
         self._preprocess_body(body)
         sid = self._session_id(request, body)
@@ -1802,12 +1879,7 @@ class BaseAdapter:
         self.inflight.setdefault(sid, set()).add(task)
         t0 = time.monotonic()
         try:
-            if downstream_format == "chat":
-                translated, tools_schema = self._translate_chat(body)
-            elif downstream_format == "responses":
-                translated, tools_schema = self._translate_responses(body)
-            else:
-                translated, tools_schema = self._translate(body)
+            translated, tools_schema = downstream.translate(body)
             prompt_ids = (
                 _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
                 if tok is not None else []
@@ -1834,7 +1906,13 @@ class BaseAdapter:
             # messages-mode forwards the body verbatim, which is only valid when the
             # downstream body is already Anthropic-shaped. Record the inbound wire
             # format so _call_messages_upstream can translate when it is not.
-            self._downstream_format = downstream_format
+            # The downstream object's class name maps back to the wire-format token
+            # _call_messages_upstream compares against ("messages" only).
+            self._downstream_format = (
+                "messages" if isinstance(downstream, MessagesDownstream) else
+                "chat" if isinstance(downstream, ChatDownstream) else
+                "responses"
+            )
             result = await self._call_upstream(prompt_ids, s, body, sid, translated=translated, tools_schema=tools_schema)
             turn = result.turn
 
@@ -1875,12 +1953,7 @@ class BaseAdapter:
             # disconnected during generation makes _respond raise here, and we
             # must not record a turn the client never received.
             try:
-                if downstream_format == "chat":
-                    response = await self._respond_chat(request, body, reply, in_tok, out_tok, stream)
-                elif downstream_format == "responses":
-                    response = await self._respond_responses(request, body, reply, in_tok, out_tok, stream)
-                else:
-                    response = await self._respond(request, body, reply, in_tok, out_tok, stream)
+                response = await downstream.respond(request, body, reply, in_tok, out_tok, stream)
             except (ConnectionResetError, asyncio.CancelledError) as e:
                 self.logger.warning(
                     "[%s] sid=%s client disconnected before response flush: %s after %.1fs",

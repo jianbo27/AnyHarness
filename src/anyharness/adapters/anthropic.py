@@ -111,7 +111,7 @@ class AnthropicAdapter(BaseAdapter):
         use the OpenAI shape (the tree's hub format) directly, without the
         Anthropic round-trip.
         """
-        return await self._run_turn(request, downstream_format="chat")
+        return await self._run_turn(request, downstream=self.chat_downstream)
 
     def _translate_chat(self, body: dict) -> tuple[list[dict], list[dict] | None]:
         """Translate an OpenAI chat-completions request to the tree's hub format.
@@ -189,7 +189,7 @@ class AnthropicAdapter(BaseAdapter):
 
     async def _run_responses_turn(self, request: web.Request) -> web.StreamResponse:
         """Handle /v1/responses: the OpenAI Responses API format (Codex CLI, Agents SDK)."""
-        return await self._run_turn(request, downstream_format="responses")
+        return await self._run_turn(request, downstream=self.responses_downstream)
 
     def _translate_responses(self, body: dict) -> tuple[list[dict], list[dict] | None]:
         """Translate a Responses API request to the tree's hub format.

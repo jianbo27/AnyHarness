@@ -29,7 +29,7 @@ def free_port():
 def start_adapter_in_thread(port, sid):
     """Start the AnyHarness aiohttp server in a background event loop thread."""
     from aiohttp import web
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
 
     os.environ.update(
         UPSTREAM_MODE="chat",
@@ -38,7 +38,7 @@ def start_adapter_in_thread(port, sid):
         SLIME_CHAT_MODEL=MODEL,
         SLIME_SESSION_ID=sid,
     )
-    adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+    adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     adapter.open_session(sid)
 
     loop = asyncio.new_event_loop()

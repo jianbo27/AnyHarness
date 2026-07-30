@@ -14,7 +14,7 @@ import os
 import pytest
 
 from anyharness import Sample, TrajectoryManager
-from anyharness.adapters import AnthropicAdapter
+from anyharness.adapters import MetaAdapter
 
 CHAT_ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
             "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS", "SLIME_CHAT_TOP_LOGPROBS")
@@ -108,7 +108,7 @@ async def _call_chat_with_fake_upstream(
     if not logprobs_on:
         os.environ.pop("SLIME_CHAT_LOGPROBS", None)
     try:
-        adapter = AnthropicAdapter(tokenizer=tokenizer, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=tokenizer, sglang_url=None)
         turn = await adapter._call_chat_upstream(
             [{"role": "user", "content": "what is 2+2"}], None,
             {"max_tokens": 64}, "lp-sid",
@@ -301,7 +301,7 @@ def test_responses_logprobs_always_dropped(monkeypatch):
                       SLIME_RESPONSES_API_KEY="test", SLIME_RESPONSES_MODEL="fake",
                       SLIME_RESPONSES_LOGPROBS="1")
     try:
-        adapter = AnthropicAdapter(tokenizer=_tokenizer_for(pairs), sglang_url=None)
+        adapter = MetaAdapter(tokenizer=_tokenizer_for(pairs), sglang_url=None)
         try:
             turn = asyncio.run(adapter._call_responses_upstream(
                 [{"role": "user", "content": "what is 2+2"}], None, {"max_tokens": 64}, "rp-sid",

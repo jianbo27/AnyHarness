@@ -23,7 +23,7 @@ src/anyharness/
   trajectory.py        # TrajectoryManager, TurnRecord, SampledSequence, TopkLogprobs
   types.py             # Sample
   parsing.py            # parse_model_output (reasoning + tool-call parsers)
-  adapters/             # AnthropicAdapter: /v1/messages downstream + 5 upstreams
+  adapters/             # MetaAdapter: /v1/messages downstream + 5 upstreams
                          #   (sglang /generate, vLLM /v1/completions, vLLM chat,
                          #    Responses, Tinker asample)
   harness/
@@ -35,7 +35,7 @@ src/anyharness/
 
 ## How it works
 
-1. The CLI builds an `AnthropicAdapter` and serves its aiohttp app on
+1. The CLI builds an `MetaAdapter` and serves its aiohttp app on
    `ADAPTER_PORT` (a background thread via `aiohttp.web.AppRunner`).
 2. `ClaudeCodeHarness` launches `claude -p <PROMPT> --output-format stream-json`
    with `ANTHROPIC_BASE_URL=<adapter>` and `ANTHROPIC_AUTH_TOKEN=<session_id>`.

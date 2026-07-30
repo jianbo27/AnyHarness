@@ -1,11 +1,11 @@
 """HTTP adapters for agent rollouts.
 
-``AnthropicAdapter`` is the concrete adapter (registers /v1/messages,
+``MetaAdapter`` is the concrete adapter (registers /v1/messages,
 /v1/chat/completions, /v1/responses); the per-protocol translate/respond logic
 lives in :mod:`anyharness.adapters.messages`, :mod:`...chat`, :mod:`...responses`,
 and shared helpers in :mod:`anyharness.adapters._common`. The package facade
 re-exports the adapter + the commonly-used protocol functions so callers can
-``from anyharness.adapters import AnthropicAdapter, _translate_messages`` without
+``from anyharness.adapters import MetaAdapter, _translate_messages`` without
 reaching into the protocol submodules. The upstream call inside
 BaseAdapter._run_turn is pluggable via UPSTREAM_MODE
 (sglang | messages | chat | responses | tinker | completions).
@@ -17,7 +17,7 @@ from anyharness.adapters._common import (
     _request_session_id,
     _sse_stream,
 )
-from anyharness.adapters.adapter import AnthropicAdapter
+from anyharness.adapters.adapter import MetaAdapter
 from anyharness.adapters.chat import (
     ChatDownstream,
     _respond_chat,
@@ -46,4 +46,4 @@ from anyharness.adapters.responses import (
     responses_output_to_blocks,
 )
 
-__all__ = ["AnthropicAdapter", "BaseAdapter"]
+__all__ = ["MetaAdapter", "BaseAdapter"]

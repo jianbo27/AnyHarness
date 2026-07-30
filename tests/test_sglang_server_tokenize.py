@@ -65,11 +65,11 @@ class _FakeSession:
 
 
 def _run(monkeypatch, tok, fake_session, **kw):
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
     monkeypatch.setattr("anyharness.adapters.common.aiohttp.ClientSession", lambda *a, **k: fake_session)
     saved = _env(**kw)
     try:
-        a = AnthropicAdapter(tokenizer=tok, sglang_url="http://sglang.invalid:30000")
+        a = MetaAdapter(tokenizer=tok, sglang_url="http://sglang.invalid:30000")
 
         class S:
             sampling_defaults = {}
@@ -156,11 +156,11 @@ def test_tools_forwarded_to_server_tokenize(monkeypatch):
             return _FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.1, 2]], "finish_reason": {"type": "stop"}}})
         return _FakeResp(404, {})
 
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
     monkeypatch.setattr("anyharness.adapters.common.aiohttp.ClientSession", lambda *a, **k: _FakeSession(handler))
     saved = _env()
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url="http://x")
+        a = MetaAdapter(tokenizer=None, sglang_url="http://x")
 
         class S:
             sampling_defaults = {}

@@ -98,12 +98,12 @@ async def _fake_acompletion_no_usage(**kw):
 
 def test_chat_upstream_surfaces_usage(monkeypatch):
     import litellm
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
 
     monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_with_usage)
     saved = _env("chat")
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         r = asyncio.run(a.upstream.sample(
             [{"role": "user", "content": "hi"}], None,
             {"max_tokens": 8}, _S(), "u"))
@@ -131,18 +131,18 @@ def test_result_usage_drives_token_counts():
 
 def test_token_level_message_level_false():
     """sglang/tinker declare message_level False (token-level, no usage surfacing)."""
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
 
     saved = _env("sglang")
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url="http://127.0.0.1:1")
+        a = MetaAdapter(tokenizer=None, sglang_url="http://127.0.0.1:1")
         assert a.upstream.message_level is False
     finally:
         _restore(saved)
     saved = _env("tinker", TINKER_BASE_URL="http://127.0.0.1:1",
                  TINKER_BASE_MODEL="m", MODEL_PATH="m")
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         assert a.upstream.message_level is False
     finally:
         _restore(saved)
@@ -151,12 +151,12 @@ def test_token_level_message_level_false():
 def test_usage_falls_back_when_upstream_omits(monkeypatch):
     """No usage on the response -> SamplingResult.usage None -> local counts."""
     import litellm
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
 
     monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_no_usage)
     saved = _env("chat")
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         r = asyncio.run(a.upstream.sample(
             [{"role": "user", "content": "hi"}], None,
             {"max_tokens": 8}, _S(), "u"))

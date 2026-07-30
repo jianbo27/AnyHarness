@@ -17,7 +17,7 @@ import pytest
 from aiohttp import web
 
 from anyharness import Sample
-from anyharness.adapters import AnthropicAdapter
+from anyharness.adapters import MetaAdapter
 
 
 def _free_port() -> int:
@@ -58,7 +58,7 @@ async def _run_chat_downstream() -> list:
                       SLIME_CHAT_BASE_URL=f"http://127.0.0.1:{up_p}",
                       SLIME_CHAT_API_KEY="test", SLIME_CHAT_MODEL="fake")
 
-    adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+    adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     ad_runner = web.AppRunner(adapter.app)
     await ad_runner.setup()
     await web.TCPSite(ad_runner, "127.0.0.1", ad_p).start()

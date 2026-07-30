@@ -4,7 +4,7 @@ Mirrors Slime's ``examples/coding_agent_rl/generate.py`` run loop, simplified to
 a single process:
 
 1. Load config from env (MODEL_PATH, upstream URL + mode, ports, prompt, output).
-2. Build the :class:`AnthropicAdapter` (the other agent's vendored module).
+2. Build the :class:`MetaAdapter` (the other agent's vendored module).
 3. Serve its aiohttp ``.app`` on ``ADAPTER_PORT`` in a background thread via
    :class:`aiohttp.web.AppRunner` (so the harness can talk to it from the main
    thread).
@@ -285,19 +285,19 @@ def load_tokenizer(cfg: Config):
 
 
 def build_adapter(cfg: Config, tokenizer: Any) -> Any:
-    """Construct the vendored AnthropicAdapter.
+    """Construct the vendored MetaAdapter.
 
     Adapter API (vendored by the parallel agent):
-        AnthropicAdapter(tokenizer=, sglang_url=, tool_parser=,
+        MetaAdapter(tokenizer=, sglang_url=, tool_parser=,
                          reasoning_parser=, fork_threshold_tokens=)
     The adapter reads ``UPSTREAM_MODE`` and ``SLIME_MESSAGES_UPSTREAM_URL`` from
     the environment itself (inside BaseAdapter.__init__ / _call_messages_upstream),
     so we pass the same kwargs in both modes — ``sglang_url`` is required by the
     signature but unused in messages mode (None is tolerated).
     """
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
 
-    return AnthropicAdapter(
+    return MetaAdapter(
         tokenizer=tokenizer,
         sglang_url=cfg.sglang_url,
         config=cfg,

@@ -25,7 +25,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from anyharness.adapters import common as C  # noqa: E402
-from anyharness.adapters import AnthropicAdapter  # noqa: E402
+from anyharness.adapters import MetaAdapter  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
 
 ENV = ("UPSTREAM_MODE", "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_API_KEY",
@@ -112,7 +112,7 @@ def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3), env=None):
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env(**(env or {}))
     try:
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, top_raw = asyncio.run(C.call_completions(
             list(prompt_ids), _Session(), body or {"max_tokens": 4},
@@ -155,7 +155,7 @@ def test_no_logprobs_requested_leaves_ids_only(monkeypatch):
     try:
         session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([5, 6])))
         monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, top_raw = asyncio.run(C.call_completions(
             [1, 2], _Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
@@ -194,7 +194,7 @@ def test_logprobs_without_token_ids_dropped(monkeypatch):
                          "logprobs": {"token_logprobs": [-0.1, -0.2]}}],
             "usage": {"prompt_tokens": 2, "completion_tokens": 2}}))
         monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, _ = asyncio.run(C.call_completions(
             [1], _Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
@@ -211,7 +211,7 @@ def test_mismatched_lengths_raise_at_construction(monkeypatch):
         session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion(
             [1, 2, 3], logprobs=[-0.1, -0.2])))  # 3 ids, 2 logprobs
         monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         with pytest.raises(ValueError, match="logprobs length"):
             asyncio.run(C.call_completions(
@@ -229,7 +229,7 @@ def test_context_cap_short_circuits(monkeypatch):
     session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([1])))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     try:
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, _ = asyncio.run(C.call_completions(
             [1, 2, 3, 4, 5], _Capped(), {"max_tokens": 16}, adapter=adapter, session_id="c-sid"))
@@ -257,7 +257,7 @@ def test_completions_is_token_level_and_routed(monkeypatch):
     session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([7, 8])))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     try:
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         assert adapter.upstream.message_level is False
         r = asyncio.run(adapter.upstream.sample(
@@ -284,7 +284,7 @@ def test_sample_topk_logprobs_wired_end_to_end(monkeypatch):
     saved = _env(SLIME_COMPLETIONS_LOGPROBS="1",
                  SLIME_COMPLETIONS_TOP_LOGPROBS=str(k))
     try:
-        adapter = AnthropicAdapter(tokenizer=_FakeTok(), sglang_url=None)
+        adapter = MetaAdapter(tokenizer=_FakeTok(), sglang_url=None)
         adapter._inbound_auth = {}
         r = asyncio.run(adapter.upstream.sample(
             [{"role": "user", "content": "hi"}], None, {"max_tokens": 4}, _Session(), "c-sid"))

@@ -1,6 +1,6 @@
 """The AnyHarness adapter subclass — shared downstream hooks + delegation.
 
-``AnthropicAdapter`` is the concrete :class:`~anyharness.adapters.common.BaseAdapter`
+``MetaAdapter`` is the concrete :class:`~anyharness.adapters.common.BaseAdapter`
 subclass: it registers the three inbound routes (``/v1/messages``,
 ``/v1/chat/completions``, ``/v1/responses``), supplies the shared hooks
 (session-id resolution, body preprocessing), and delegates each format's
@@ -36,12 +36,12 @@ from anyharness.adapters.responses import _respond_responses, _translate_respons
 logger = logging.getLogger(__name__)
 
 
-class AnthropicAdapter(BaseAdapter):
+class MetaAdapter(BaseAdapter):
     """Anthropic Messages-compatible HTTP adapter: wire translation and reply
     framing only; the turn machinery is inherited from BaseAdapter."""
 
     logger = logger
-    log_prefix = "anthropic_adapter"
+    log_prefix = "meta_adapter"
     max_token_keys = ("max_tokens",)
     stop_keys = ("stop_sequences",)
 

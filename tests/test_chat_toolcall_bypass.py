@@ -88,7 +88,7 @@ def _vllm_resp(content, tool_calls=None):
 
 def test_tool_call_replay_uses_raw_http(monkeypatch):
     import litellm
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
     from anyharness.adapters import common as C
 
     litellm_called = []
@@ -102,7 +102,7 @@ def test_tool_call_replay_uses_raw_http(monkeypatch):
 
     saved = _env()
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
         msgs = [
             {"role": "user", "content": "read x"},
@@ -121,7 +121,7 @@ def test_tool_call_replay_uses_raw_http(monkeypatch):
 
 def test_tool_free_turn_uses_litellm(monkeypatch):
     import litellm
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
     from anyharness.adapters import common as C
 
     litellm_called = []
@@ -143,7 +143,7 @@ def test_tool_free_turn_uses_litellm(monkeypatch):
 
     saved = _env()
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
         r = asyncio.run(a.upstream.sample([{"role": "user", "content": "hi"}], None, {"max_tokens": 8}, _S(), "b"))
         assert len(litellm_called) == 1, "tool-free turn must use litellm"
@@ -154,7 +154,7 @@ def test_tool_free_turn_uses_litellm(monkeypatch):
 
 
 def test_raw_path_returns_paired_ids_logprobs(monkeypatch):
-    from anyharness.adapters import AnthropicAdapter
+    from anyharness.adapters import MetaAdapter
     from anyharness.adapters import common as C
 
     session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_resp("done", tool_calls=[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}])))
@@ -162,7 +162,7 @@ def test_raw_path_returns_paired_ids_logprobs(monkeypatch):
 
     saved = _env(SLIME_CHAT_LOGPROBS="1")
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
         msgs = [{"role": "user", "content": "x"},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": {"a": 1}}}]},

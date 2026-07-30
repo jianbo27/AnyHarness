@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 os.environ.setdefault("UPSTREAM_MODE", "sglang")
 
 from anyharness.adapters import common as C  # noqa: E402
-from anyharness.adapters import AnthropicAdapter  # noqa: E402
+from anyharness.adapters import MetaAdapter  # noqa: E402
 
 # one real capture: 16 sampled tokens with 16 matching logprobs
 LIVE_TOKENS = [198, 71093, 12305, 198, 2, 257, 653, 257, 653, 257, 653, 257, 653, 257, 653, 257]
@@ -106,7 +106,7 @@ class _FakeSession:
 def _run_tinker(monkeypatch, script, *, body=None, session=None, prompt_ids=(1, 2, 3, 4)):
     fake = _FakeSession(script)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
-    adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+    adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     turn, top_k = asyncio.run(C.call_tinker_sample(
         list(prompt_ids), session or _Session(), body or {"max_tokens": 16},
         adapter=adapter, session_id="tk-sid",
@@ -243,7 +243,7 @@ def test_tinker_warns_on_tokenizer_family_mismatch(monkeypatch, caplog):
     })
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     try:
-        adapter = AnthropicAdapter(tokenizer=_Tok(), sglang_url=None)
+        adapter = MetaAdapter(tokenizer=_Tok(), sglang_url=None)
         with caplog.at_level("WARNING"):
             asyncio.run(C.call_tinker_sample(
                 [1, 2], _Session(), {"max_tokens": 8}, adapter=adapter, session_id="mm"))
@@ -269,7 +269,7 @@ def test_tinker_no_warning_on_matching_family(monkeypatch, caplog):
     })
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     try:
-        adapter = AnthropicAdapter(tokenizer=_Tok(), sglang_url=None)
+        adapter = MetaAdapter(tokenizer=_Tok(), sglang_url=None)
         with caplog.at_level("WARNING"):
             asyncio.run(C.call_tinker_sample(
                 [1, 2], _Session(), {"max_tokens": 8}, adapter=adapter, session_id="ok"))
@@ -344,7 +344,7 @@ def test_tinker_context_cap_short_circuits(monkeypatch):
     fake = _FakeSession({})
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     try:
-        adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         turn, top_k = asyncio.run(C.call_tinker_sample(
             [1, 2, 3, 4, 5], _Capped(), {"max_tokens": 16}, adapter=adapter, session_id="tk-sid",
         ))

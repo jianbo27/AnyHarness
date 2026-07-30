@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from anyharness.adapters import AnthropicAdapter  # noqa: E402
+from anyharness.adapters import MetaAdapter  # noqa: E402
 
 SAVED = ("UPSTREAM_MODE", "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_MODEL",
          "SLIME_RESPONSES_API_KEY")
@@ -37,7 +37,7 @@ def test_responses_flattens_nested_tools(monkeypatch):
     monkeypatch.setattr(litellm, "aresponses", fake)
     saved = _env()
     try:
-        a = AnthropicAdapter(tokenizer=None, sglang_url=None)
+        a = MetaAdapter(tokenizer=None, sglang_url=None)
         nested = [{"type": "function", "function": {"name": "read", "description": "d",
                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
         try:

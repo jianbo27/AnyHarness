@@ -27,7 +27,7 @@ os.environ.setdefault("SLIME_MESSAGES_UPSTREAM_URL", "http://127.0.0.1:9")
 from aiohttp.test_utils import TestClient, TestServer
 
 from anyharness import Sample, TurnRecord
-from anyharness.adapters import AnthropicAdapter
+from anyharness.adapters import MetaAdapter
 from anyharness.adapters.common import tool_call_dict
 from anyharness.dump import dump_samples_sft
 
@@ -80,7 +80,7 @@ async def _post(client, sid, body):
 
 
 async def _run_pipeline(tmp_path, body1, body2, with_tool=True):
-    adapter = AnthropicAdapter(tokenizer=None, sglang_url=None)
+    adapter = MetaAdapter(tokenizer=None, sglang_url=None)
 
     # Return (TurnRecord, content_blocks) — the new messages-mode contract.
     # content_blocks carry the structured Anthropic blocks (tool_use/thinking/text)

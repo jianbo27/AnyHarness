@@ -16,7 +16,7 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters.common import sid_from_bearer, tool_call_dict
+from anyharness.adapters.downstream import sid_from_bearer, tool_call_dict
 
 
 class ContentBlock(dict):

@@ -13,7 +13,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.common import _ensure_tool_call_ids, _nest_tools  # noqa: E402
+from anyharness.adapters.midstream import _ensure_tool_call_ids  # noqa: E402
+from anyharness.adapters.upstream import _nest_tools  # noqa: E402
 
 
 def test_nest_flat_to_nested():

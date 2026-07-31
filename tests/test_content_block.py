@@ -243,7 +243,7 @@ def test_L6_end_to_end_pipeline_lossless():
     by reference (from_result is field-for-field, no transform). After upgrading
     at the producer boundary, the blocks survive the carrier hop value-equal and
     type-stable — the typed subclass is not stripped to plain dict."""
-    from anyharness.adapters.common import SamplingResult
+    from anyharness.adapters.upstream import SamplingResult
     from anyharness.adapters.types import MidStreamResponse
     from anyharness.trajectory import TurnRecord
 

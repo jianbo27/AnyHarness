@@ -83,7 +83,7 @@ def _chat_resp(content="hi", tool_calls=None, finish="stop"):
 
 def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3)):
     session = _FakeSession(handler)
-    monkeypatch.setattr(__import__("anyharness.adapters.common", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
+    monkeypatch.setattr(__import__("anyharness.adapters.upstream", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:
         from anyharness.adapters import MetaAdapter
@@ -118,7 +118,7 @@ def test_tool_call_replay_native_http(monkeypatch):
         {"role": "tool", "tool_call_id": "c1", "content": "X"},
     ]
     session = _FakeSession(lambda url, kw: _FakeResp(200, _chat_resp("done", tool_calls=tc, finish="tool_calls")))
-    monkeypatch.setattr(__import__("anyharness.adapters.common", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
+    monkeypatch.setattr(__import__("anyharness.adapters.upstream", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:
         from anyharness.adapters import MetaAdapter

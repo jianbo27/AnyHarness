@@ -17,7 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.common import Reply  # noqa: E402
+from anyharness.adapters.midstream import Reply  # noqa: E402
 from anyharness.adapters.responses import _respond_responses  # noqa: E402
 
 

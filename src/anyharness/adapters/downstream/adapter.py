@@ -1,10 +1,10 @@
 """The AnyHarness adapter subclass — shared downstream hooks + delegation.
 
-``MetaAdapter`` is the concrete :class:`~anyharness.adapters.common.BaseAdapter`
+``MetaAdapter`` is the concrete :class:`~anyharness.adapters.midstream.BaseAdapter`
 subclass: it registers the three inbound routes (``/v1/messages``,
 ``/v1/chat/completions``, ``/v1/responses``), supplies the shared hooks
 (session-id resolution, body preprocessing), and delegates each format's
-translate/respond to its :class:`~anyharness.adapters.common.DownstreamFormat`
+translate/respond to its :class:`~anyharness.adapters.downstream.DownstreamFormat`
 impl in :mod:`anyharness.adapters.messages` / :mod:`...chat` / :mod:`...responses`.
 
 The per-protocol translation and rendering logic lives in those modules (and the
@@ -18,7 +18,7 @@ import logging
 
 from aiohttp import web
 
-from anyharness.adapters.common import BaseAdapter, Reply, manager_finish_reason
+from anyharness.adapters.midstream import BaseAdapter, Reply, manager_finish_reason
 from anyharness.adapters.messages import (
     _build_reply_parts,
     _count_tokens,

@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.common import Session, SamplingParams  # noqa: E402
+from anyharness.adapters.upstream import Session, SamplingParams  # noqa: E402
 
 
 def test_from_body_temperature_max_tokens_stop():

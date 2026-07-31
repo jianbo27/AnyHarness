@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 os.environ.setdefault("UPSTREAM_MODE", "sglang-slash-generate")
 
-from anyharness.adapters import common as C  # noqa: E402
+from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
 
 # one real capture: 16 sampled tokens with 16 matching logprobs

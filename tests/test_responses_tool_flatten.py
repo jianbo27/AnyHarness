@@ -8,7 +8,7 @@ import os
 import pytest
 
 from anyharness.adapters import MetaAdapter  # noqa: E402
-from anyharness.adapters.common import Session  # noqa: E402
+from anyharness.adapters.upstream import Session  # noqa: E402
 
 SAVED = ("UPSTREAM_MODE", "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_MODEL",
          "SLIME_RESPONSES_API_KEY")
@@ -48,7 +48,7 @@ class _FakeSession:
 
 def test_responses_flattens_nested_tools(monkeypatch):
     """nested {type,function:{...}} -> flat {type,name,description,parameters}."""
-    from anyharness.adapters import common as C
+    from anyharness.adapters import midstream as C
     # minimal valid responses payload so parsing doesn't crash
     resp = {"id": "r1", "status": "completed", "output": []}
     session = _FakeSession(resp)

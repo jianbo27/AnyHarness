@@ -24,8 +24,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.common import SamplingUpstream
-from anyharness.adapters import common as C  # noqa: E402
+from anyharness.adapters.upstream import SamplingUpstream
+from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
 
@@ -260,7 +260,7 @@ def test_completions_is_token_level_and_routed(monkeypatch):
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
-        assert isinstance(adapter.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
+        assert isinstance(adapter.upstream, __import__("anyharness.adapters.upstream", fromlist=["SamplingUpstream"]).SamplingUpstream)
         r = asyncio.run(adapter.upstream.sample(
             [{"role": "user", "content": "hi"}], None, {"max_tokens": 4}, _Session(), "c-sid"))
     finally:

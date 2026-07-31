@@ -16,18 +16,10 @@ from typing import Any
 from aiohttp import web
 
 from anyharness.adapters._common import ToolMessage, block_from_dict
-from anyharness.adapters.common import _DelegatingDownstream, tool_call_dict
+from anyharness.adapters.downstream import tool_call_dict
 
 
-class ResponsesDownstream(_DelegatingDownstream):
-    """OpenAI ``/v1/responses``: translate/respond via ``_translate_responses``
-    / ``_respond_responses`` on the adapter."""
-
-    def translate(self, body):
-        return self._a._translate_responses(body)
-
-    async def respond(self, request, body, reply, in_tok, out_tok, stream):
-        return await self._a._respond_responses(request, body, reply, in_tok, out_tok, stream)
+# ResponsesDownstream has moved to anyharness.adapters.downstream.impls
 
 
 def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:

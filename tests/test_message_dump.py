@@ -978,7 +978,7 @@ def test_build_reply_preserves_non_standard_block_types():
 def test_multiblock_prompt_joined_with_double_newline():
     """flatten_content joins multi-block text with \\n\\n (production parity),
     so a multi-block system prompt tokenizes like production SFT data."""
-    from anyharness.adapters.common import flatten_content
+    from anyharness.adapters.downstream import flatten_content
 
     joined = flatten_content([{"type": "text", "text": "line one"}, {"type": "text", "text": "line two"}])
     assert joined == "line one\n\nline two"
@@ -1067,7 +1067,7 @@ def test_stringify_tool_call_args_serializes_dict_for_wire():
     """_stringify_tool_call_args turns dict arguments into a JSON string for the
     chat upstream (some endpoints reject dict args in replayed history), without
     touching the original messages."""
-    from anyharness.adapters.common import _stringify_tool_call_args
+    from anyharness.adapters.midstream import _stringify_tool_call_args
 
     original = [
         {"role": "system", "content": "s"},

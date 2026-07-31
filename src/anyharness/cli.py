@@ -403,18 +403,19 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
         samples = await adapter.finish_session(
             session_id, base_sample=Sample(index=0), reward=0.0
         )
-        # In messages mode the token-level dump is empty (no logprobs/tokens);
-        # also write the message-level SFT trajectory so the conversation is
-        # captured. Both dumps are written when samples are available. We write
-        # BOTH flavors (glm52 dict-arguments + openai_wire stringified) so users
-        # can pick based on their datasets version: glm52 needs datasets>=4.7
-        # (or an explicit Json() Features schema); openai_wire loads on
-        # datasets<4.7 which infers tool_calls.function.arguments as a string.
+        # Dump the trajectory so programmatic callers (and main()) see it on disk.
+        # Token-level backends (sglang/mint/tinker) carry real tokens+logprobs in
+        # each Sample -> dump_samples writes them. Messages-style backends
+        # (messages/chat/responses) have empty token arrays (output_ids==[]) so
+        # the token dump carries only prompt+response text; we ALSO write the
+        # message-level SFT schema (glm52 + openai_wire flavors) so the full
+        # conversation with tool calls is captured regardless of datasets version.
         if cfg.upstream_mode in ("messages", "chat", "responses"):
             from .dump import dump_samples_sft
 
             dump_samples_sft(samples, cfg.output_dir, flavor="glm52")
             dump_samples_sft(samples, cfg.output_dir, flavor="openai_wire")
+        dump_samples(samples, cfg.output_dir)
         return samples
     finally:
         server.stop()
@@ -439,8 +440,7 @@ def main() -> None:
     cfg.validate()
 
     samples = asyncio.run(run_once(cfg))
-    out = dump_samples(samples, cfg.output_dir)
-    print(f"wrote {len(samples)} sample(s) to {out}")
+    print(f"wrote {len(samples)} sample(s) to {cfg.output_dir}")
 
 
 if __name__ == "__main__":

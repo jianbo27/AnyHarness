@@ -66,7 +66,7 @@ class _FakeSession:
 
 def _run(monkeypatch, tok, fake_session, **kw):
     from anyharness.adapters import MetaAdapter
-    monkeypatch.setattr("anyharness.adapters.common.aiohttp.ClientSession", lambda *a, **k: fake_session)
+    monkeypatch.setattr("anyharness.adapters.upstream.aiohttp.ClientSession", lambda *a, **k: fake_session)
     saved = _env(**kw)
     try:
         a = MetaAdapter(tokenizer=tok, sglang_url="http://sglang.invalid:30000")
@@ -157,7 +157,7 @@ def test_tools_forwarded_to_server_tokenize(monkeypatch):
         return _FakeResp(404, {})
 
     from anyharness.adapters import MetaAdapter
-    monkeypatch.setattr("anyharness.adapters.common.aiohttp.ClientSession", lambda *a, **k: _FakeSession(handler))
+    monkeypatch.setattr("anyharness.adapters.upstream.aiohttp.ClientSession", lambda *a, **k: _FakeSession(handler))
     saved = _env()
     try:
         a = MetaAdapter(tokenizer=None, sglang_url="http://x")

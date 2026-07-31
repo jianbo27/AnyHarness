@@ -24,7 +24,7 @@ from anyharness.adapters import (  # noqa: E402
     hub_to_anthropic_messages,
     responses_output_to_blocks,
 )
-from anyharness.adapters.common import _AttrView  # noqa: E402
+from anyharness.adapters.midstream import _AttrView  # noqa: E402
 
 NESTED = [{"type": "function", "function": {
     "name": "read", "description": "d",

@@ -17,7 +17,7 @@ from anyharness.adapters import (
     _build_reply_parts_from_blocks,
     _translate_messages,
 )
-from anyharness.adapters.common import _consume_messages_sse
+from anyharness.adapters.upstream import _consume_messages_sse
 from anyharness.sharegpt_dump import _node_chain_to_sharegpt
 
 THINK_SIG = "EuYBCkYBsignatureBlobExample"
@@ -128,7 +128,7 @@ def test_context_management_stripped():
 
 
 def test_beta_denylist_filters_rejected_flags():
-    from anyharness.adapters.common import _BETA_DENYLIST
+    from anyharness.adapters.midstream import _BETA_DENYLIST
     assert "prompt-caching-scope-2026-01-05" in _BETA_DENYLIST
     assert "advanced-tool-use-2025-11-20" in _BETA_DENYLIST
     # a normal flag is kept

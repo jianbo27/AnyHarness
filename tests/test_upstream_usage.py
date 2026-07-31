@@ -119,7 +119,7 @@ def _chat_payload(content="ok", usage=None):
 
 def test_chat_upstream_surfaces_usage(monkeypatch):
     from anyharness.adapters import MetaAdapter
-    from anyharness.adapters import common as C
+    from anyharness.adapters import upstream as C
 
     session = _FakeSession(_chat_payload("ok", {"prompt_tokens": 19, "completion_tokens": 64}))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
@@ -136,7 +136,7 @@ def test_chat_upstream_surfaces_usage(monkeypatch):
 
 def test_result_usage_drives_token_counts():
     """The _run_turn computation: result.usage -> prompt/completion tokens."""
-    from anyharness.adapters.common import SamplingResult
+    from anyharness.adapters.upstream import SamplingResult
     from anyharness.trajectory import TurnRecord
 
     # mimic _run_turn's branch
@@ -158,14 +158,14 @@ def test_token_level_is_sampling_upstream():
     saved = _env("sglang-slash-generate")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url="http://127.0.0.1:1")
-        assert isinstance(a.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
+        assert isinstance(a.upstream, __import__("anyharness.adapters.upstream", fromlist=["SamplingUpstream"]).SamplingUpstream)
     finally:
         _restore(saved)
     saved = _env("mint-slash-asample", MINT_BASE_URL="http://127.0.0.1:1",
                  MINT_BASE_MODEL="m", MODEL_PATH="m")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
-        assert isinstance(a.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
+        assert isinstance(a.upstream, __import__("anyharness.adapters.upstream", fromlist=["SamplingUpstream"]).SamplingUpstream)
     finally:
         _restore(saved)
 
@@ -173,7 +173,7 @@ def test_token_level_is_sampling_upstream():
 def test_usage_falls_back_when_upstream_omits(monkeypatch):
     """No usage on the response -> SamplingResult.usage None -> local counts."""
     from anyharness.adapters import MetaAdapter
-    from anyharness.adapters import common as C
+    from anyharness.adapters import upstream as C
 
     session = _FakeSession(_chat_payload("ok", None))  # no usage key
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)

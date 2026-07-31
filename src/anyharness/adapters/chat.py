@@ -16,19 +16,9 @@ from typing import Any
 from aiohttp import web
 
 from anyharness.adapters._common import ToolMessage, _sse_stream, block_from_dict
-from anyharness.adapters.common import _DelegatingDownstream
 
 
-class ChatDownstream(_DelegatingDownstream):
-    """OpenAI ``/v1/chat/completions``: translate/respond bodies live on the
-    adapter (``_translate_chat`` / ``_respond_chat``); delegate there so a
-    future move of the body into this class is a verbatim cut, not a rewrite."""
-
-    def translate(self, body):
-        return self._a._translate_chat(body)
-
-    async def respond(self, request, body, reply, in_tok, out_tok, stream):
-        return await self._a._respond_chat(request, body, reply, in_tok, out_tok, stream)
+# ChatDownstream has moved to anyharness.adapters.downstream.impls
 
 
 def chat_response_to_blocks(response: Any) -> tuple[list[dict], str]:

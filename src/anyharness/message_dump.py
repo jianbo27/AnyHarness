@@ -47,7 +47,7 @@ from .types import Sample
 def _flatten_content(c: Any) -> str:
     """Flatten a wire content value (Anthropic or OpenAI blocks) to a string.
 
-    Mirrors :func:`anyharness.adapters.common.flatten_content` for the
+    Mirrors :func:`anyharness.adapters.downstream.flatten_content` for the
     assistant-text extraction path. Multiple blocks are joined with ``"\\n\\n"``
     (GAP B: matches the production GLM-5.2 converter's
     :func:`export_covered_claude_events_to_glm52_sft.content_part_to_text`, which

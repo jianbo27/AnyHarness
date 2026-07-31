@@ -20,27 +20,13 @@ from typing import Any
 from aiohttp import web
 
 from anyharness.adapters._common import ToolMessage
-from anyharness.adapters.common import (
-    Reply,
-    _DelegatingDownstream,
-    flatten_content,
-    manager_finish_reason,
-    tool_call_dict,
-)
+from anyharness.adapters.midstream import Reply, manager_finish_reason
+from anyharness.adapters.downstream import flatten_content, tool_call_dict
 from anyharness.parsing import ParsedModelOutput
 
 
-class MessagesDownstream(_DelegatingDownstream):
-    """Anthropic ``/v1/messages``: the adapter's own hooks (``_translate``,
-    ``_build_reply``, ``_respond``) already speak this format, so delegate."""
-
-    def translate(self, body):
-        return self._a._translate(body)
-
-    async def respond(self, request, body, reply, in_tok, out_tok, stream):
-        return await self._a._respond(request, body, reply, in_tok, out_tok, stream)
-
-
+# MessagesDownstream has moved to anyharness.adapters.downstream.impls
+# (alongside the other concrete DownstreamFormat impls).
 # --- Translation (Anthropic wire -> chat-template messages) ---
 
 

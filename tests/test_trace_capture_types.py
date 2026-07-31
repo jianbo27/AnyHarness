@@ -21,7 +21,7 @@ from anyharness.trajectory import (  # noqa: E402
     TurnRecord,
     to_stop_reason,
 )
-from anyharness.adapters.common import _sglang_topk_to_typed  # noqa: E402
+from anyharness.adapters.upstream import _sglang_topk_to_typed  # noqa: E402
 
 
 # --- SampledSequence invariant ---

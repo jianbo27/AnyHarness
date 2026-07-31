@@ -28,7 +28,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from anyharness import Sample, TurnRecord
 from anyharness.adapters import MetaAdapter
-from anyharness.adapters.common import tool_call_dict
+from anyharness.adapters.downstream import tool_call_dict
 from anyharness.dump import dump_samples_sft
 
 TOOLS = [
@@ -60,7 +60,7 @@ def _build_canned_reply(adapter, *, with_tool: bool):
             blocks = [{"type": "tool_use", "id": tu_id, "name": tu["name"], "input": tu["input"]}]
             manager_message = {"role": "assistant", "content": ""}
             manager_message["tool_calls"] = [tool_call_dict(tu["name"], tu.get("input"))]
-            from anyharness.adapters.common import Reply, manager_finish_reason
+            from anyharness.adapters.midstream import Reply, manager_finish_reason
             return Reply(
                 manager_message=manager_message,
                 finish_reason=manager_finish_reason([tu], "tool_calls"),

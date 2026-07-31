@@ -16,10 +16,10 @@ slipping through as bare dicts:
 
 ``MidStreamResponse`` is deliberately a *separate* type from
 ``UpStreamResponse``: the former is what the shared pipeline consumes (turn +
-content_blocks + usage, i.e. the :class:`~anyharness.adapters.common.SamplingResult`
+content_blocks + usage, i.e. the :class:`~anyharness.adapters.upstream.SamplingResult`
 shape), the latter is the per-backend output contract (ids + logprobs +
 content_blocks + usage + finish_reason). They are not aliases of
-:class:`~anyharness.adapters.common.SamplingResult`; the existing carrier is
+:class:`~anyharness.adapters.upstream.SamplingResult`; the existing carrier is
 reused unchanged (tests construct it directly and call ``sample()`` by
 position), and these types wrap/annotate the pipeline boundary.
 
@@ -46,10 +46,10 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from anyharness.trajectory import TurnRecord
 
-if TYPE_CHECKING:  # avoid a runtime cycle: common <-> types
+if TYPE_CHECKING:  # avoid a runtime cycle: types <-> upstream
     from aiohttp import web
 
-    from anyharness.adapters.common import SamplingResult
+    from anyharness.adapters.upstream import SamplingResult
 
 __all__ = [
     "DownStreamRequest",
@@ -165,10 +165,8 @@ def make_downstream_request(
     pipeline reads a format tag — mirroring the previous local. Kept here so
     ``_run_turn`` stays free of format branching.
     """
-    # Lazy import: the impl classes live in the per-protocol modules which
-    # import common, so a top-level import here would cycle.
-    from anyharness.adapters.messages import MessagesDownstream
-    from anyharness.adapters.chat import ChatDownstream
+    # Lazy import: the impl classes live in anyharness.adapters.downstream.
+    from anyharness.adapters.downstream import MessagesDownstream, ChatDownstream
 
     if isinstance(downstream, MessagesDownstream):
         return MessagesDownStreamRequest(body, downstream)
@@ -275,7 +273,7 @@ class MidStreamResponse:
 
     Deliberately *not* ``UpStreamResponse``: this carries exactly what
     ``_run_turn`` reads (turn + content_blocks + usage + top_logprobs) — the
-    :class:`~anyharness.adapters.common.SamplingResult` shape — whereas
+    :class:`~anyharness.adapters.upstream.SamplingResult` shape — whereas
     ``UpStreamResponse`` is the per-backend output contract (ids + logprobs).
     Built from a ``SamplingResult`` via :meth:`from_result`.
     """
@@ -417,7 +415,7 @@ class UpStreamResponse(Protocol):
 
     Distinct from :class:`MidStreamResponse`: this is the *backend* output
     contract (ids + logprobs + finish_reason), which the
-    :class:`~anyharness.adapters.common.SamplingResult`/``MidStreamResponse``
+    :class:`~anyharness.adapters.upstream.SamplingResult`/``MidStreamResponse``
     pipeline shape is built from."""
 
     output_ids: list[int]

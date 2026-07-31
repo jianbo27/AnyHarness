@@ -79,7 +79,7 @@ def test_template_strips_think_block_from_history():
 def _run_tool_loop(n_turns: int, *, think: bool, fork_threshold: int = 1024):
     """Drive TrajectoryManager over a tool loop; return (sampled, trained)."""
     from anyharness import Sample, TrajectoryManager, TurnRecord
-    from anyharness.adapters.common import _render_token_ids
+    from anyharness.adapters.midstream import _render_token_ids
 
     tok = _tokenizer()
     encode = lambda s: tok(s, add_special_tokens=False)["input_ids"]  # noqa: E731
@@ -159,7 +159,7 @@ def test_drifted_turns_fork_rather_than_zeroing():
     trained tokens a REALIGN would destroy, not on the incoming response length.
     """
     from anyharness import Sample, TrajectoryManager, TurnRecord
-    from anyharness.adapters.common import _render_token_ids
+    from anyharness.adapters.midstream import _render_token_ids
 
     tok = _tokenizer()
     encode = lambda s: tok(s, add_special_tokens=False)["input_ids"]  # noqa: E731

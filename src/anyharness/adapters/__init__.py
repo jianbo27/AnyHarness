@@ -19,16 +19,20 @@ from anyharness.adapters._common import (
     _request_session_id,
     _sse_stream,
 )
-from anyharness.adapters.adapter import MetaAdapter
+from anyharness.adapters.downstream.adapter import MetaAdapter
 from anyharness.adapters.chat import (
-    ChatDownstream,
     _respond_chat,
     _translate_chat,
     chat_response_to_blocks,
 )
-from anyharness.adapters.common import BaseAdapter, DownstreamFormat
-from anyharness.adapters.messages import (
+from anyharness.adapters.midstream import BaseAdapter
+from anyharness.adapters.downstream import (
+    DownstreamFormat,
     MessagesDownstream,
+    ChatDownstream,
+    ResponsesDownstream,
+)
+from anyharness.adapters.messages import (
     _build_reply_parts,
     _count_tokens,
     _fold_mid_list_system_into_user,
@@ -41,7 +45,6 @@ from anyharness.adapters.messages import (
     hub_to_anthropic_messages,
 )
 from anyharness.adapters.responses import (
-    ResponsesDownstream,
     _respond_responses,
     _responses_sse_stream,
     _translate_responses,

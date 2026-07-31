@@ -31,7 +31,8 @@ from anyharness.adapters.types import (  # noqa: E402
     SglangUpStreamResponse,
     make_downstream_request,
 )
-from anyharness.adapters.common import SamplingResult, Reply, Session  # noqa: E402
+from anyharness.adapters.upstream import SamplingResult, Session  # noqa: E402
+from anyharness.adapters.midstream import Reply  # noqa: E402
 from anyharness.trajectory import TurnRecord  # noqa: E402
 
 
@@ -137,9 +138,11 @@ def test_responses_downstream_request_format_tag():
 
 def test_make_downstream_request_routes_by_downstream_type():
     """make_downstream_request returns the right subclass for each downstream."""
-    from anyharness.adapters.messages import MessagesDownstream
-    from anyharness.adapters.chat import ChatDownstream
-    from anyharness.adapters.responses import ResponsesDownstream
+    from anyharness.adapters.downstream import (
+        MessagesDownstream,
+        ChatDownstream,
+        ResponsesDownstream,
+    )
     from anyharness.adapters import MetaAdapter
 
     a = MetaAdapter(tokenizer=None, sglang_url=None)
@@ -271,9 +274,11 @@ def test_L7_make_downstream_request_identity_passthrough():
     object + the same downstream; translate/render delegate to that downstream.
     Pins that the wrapper never clones the body (which would break callers that
     mutate body post-construction expecting the req to see it)."""
-    from anyharness.adapters.messages import MessagesDownstream
-    from anyharness.adapters.chat import ChatDownstream
-    from anyharness.adapters.responses import ResponsesDownstream
+    from anyharness.adapters.downstream import (
+        MessagesDownstream,
+        ChatDownstream,
+        ResponsesDownstream,
+    )
     from anyharness.adapters import MetaAdapter
 
     a = MetaAdapter(tokenizer=None, sglang_url=None)
@@ -326,7 +331,7 @@ class _RecordingDownstream:
 
 def test_known_lossy_image_content_is_omitted():
     """Images are replaced with [image omitted] — known lossy, documented."""
-    from anyharness.adapters.common import flatten_content
+    from anyharness.adapters.downstream import flatten_content
     result = flatten_content([{"type": "image", "source": {"data": "base64..."}}])
     assert "[image omitted]" in result
     assert "base64" not in result  # pixel data lost
@@ -334,7 +339,7 @@ def test_known_lossy_image_content_is_omitted():
 
 def test_known_lossy_tool_call_dict_drops_id():
     """tool_call_dict deliberately drops the wire id for tree dict-equality."""
-    from anyharness.adapters.common import tool_call_dict
+    from anyharness.adapters.downstream import tool_call_dict
     tc = tool_call_dict("read", {"path": "x"})
     assert "id" not in tc
     assert tc["function"]["name"] == "read"

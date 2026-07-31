@@ -59,6 +59,18 @@ def test_respond_tool_calls_stringified():
     assert isinstance(fc["arguments"], str) and json.loads(fc["arguments"]) == {"path": "x"}
 
 
+def test_respond_tool_call_synthesizes_call_id():
+    """tool_call with no id (tree drops it) -> call_id synthesized, not empty."""
+    mm = {"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": "read", "arguments": {"path": "x"}}}]}  # no id
+    async def h(request):
+        return await _respond_responses(request, {}, _reply(mm, "tool_calls"), 1, 1, False)
+    resp = json.loads(asyncio.run(_run(h)))
+    fc = [o for o in resp["output"] if o.get("type") == "function_call"][0]
+    assert fc["call_id"], "call_id must be synthesized, not empty"
+    assert fc["call_id"].startswith("call_")
+
+
 def test_respond_reasoning_item():
     mm = {"role": "assistant", "content": "ans", "reasoning_content": "thinking"}
     async def h(request):

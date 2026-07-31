@@ -261,7 +261,8 @@ async def _respond_responses(request, body, reply, in_tok, out_tok, stream) -> w
         if isinstance(args, dict):
             args = json.dumps(args, ensure_ascii=False)
         output.append({"id": f"fc_{secrets.token_hex(8)}", "type": "function_call",
-            "call_id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": args})
+            "call_id": tc.get("id") or f"call_{secrets.token_hex(8)}",
+            "name": fn.get("name", ""), "arguments": args})
 
     status = "completed" if fr not in ("length",) else "incomplete"
     resp = {

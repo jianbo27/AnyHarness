@@ -19,7 +19,58 @@ from aiohttp import web
 from anyharness.adapters.common import sid_from_bearer, tool_call_dict
 
 
-class ThinkingBlock(dict):
+class ContentBlock(dict):
+    """Base for all upstream-generated content blocks.
+
+    A ``dict`` subclass with ``__slots__ = ()`` so it round-trips through
+    ``json.dumps`` unchanged (the wire boundary is JSON — see
+    ``_render_stream``/``_parse_messages_json``), ``==`` stays plain dict
+    equality (the ``test_round_trip`` contract), and zero memory overhead.
+    Subclasses add typed read properties for the fields their block carries;
+    they never replace dict access — the wire still reads ``block["type"]``.
+
+    Construction is via :func:`block_from_dict`, which upgrades a plain dict
+    (from ``json.loads``) to the matching subclass, leaving unknown block types
+    as plain dict so no information is lost at the type boundary.
+    """
+
+    __slots__ = ()
+
+    @property
+    def kind(self) -> str:
+        """The block's wire ``type`` (e.g. ``"text"``). Stable across subclasses."""
+        return self.get("type", "")
+
+
+class TextBlock(ContentBlock):
+    """``{"type": "text", "text": ...}``."""
+
+    __slots__ = ()
+
+    @property
+    def text(self) -> str:
+        return self.get("text") or ""
+
+
+class ToolUseBlock(ContentBlock):
+    """``{"type": "tool_use", "id", "name", "input"}``."""
+
+    __slots__ = ()
+
+    @property
+    def name(self) -> str:
+        return self.get("name") or "tool"
+
+    @property
+    def input(self) -> dict:
+        return self.get("input") or {}
+
+    @property
+    def id(self) -> str:
+        return self.get("id") or ""
+
+
+class ThinkingBlock(ContentBlock):
     """A thinking/reasoning block carrying plaintext + encrypted provenance.
 
     Anthropic's extended thinking returns a ``thinking`` block with:
@@ -50,6 +101,58 @@ class ThinkingBlock(dict):
     def encrypted_content(self) -> str | None:
         """Opaque encrypted reasoning (round-trips through the tree)."""
         return self.get("encrypted_content")
+
+
+class RedactedThinkingBlock(ContentBlock):
+    """``{"type": "redacted_thinking", "encrypted_content"}`` — opaque provenance
+    with no plaintext. Distinct from ``ThinkingBlock`` so consumers can branch
+    on whether plaintext is available (``summary`` is empty here)."""
+
+    __slots__ = ()
+
+    @property
+    def encrypted_content(self) -> str | None:
+        return self.get("encrypted_content")
+
+
+class CodeBlock(ContentBlock):
+    """``{"type": "code", "code": ...}`` — code content (folded as text downstream)."""
+
+    __slots__ = ()
+
+    @property
+    def code(self) -> str:
+        return self.get("code") or ""
+
+
+_BLOCK_TYPES: dict[str, type[ContentBlock]] = {
+    "text": TextBlock,
+    "tool_use": ToolUseBlock,
+    "thinking": ThinkingBlock,
+    "reasoning": ThinkingBlock,      # production converter treats reasoning as thinking
+    "analysis": ThinkingBlock,       # likewise
+    "redacted_thinking": RedactedThinkingBlock,
+    "code": CodeBlock,
+}
+
+
+def block_from_dict(d: dict) -> ContentBlock | dict:
+    """Upgrade a plain dict (from ``json.loads``) to its typed ``ContentBlock``
+    subclass when its ``type`` is known. Unknown block types (image/audio/video,
+    server_tool_use, anything new) stay a plain dict — no information lost at the
+    type boundary, and ``json.dumps``/``==`` behave identically either way.
+
+    Idempotent: a block already upgraded (a ``ContentBlock`` subclass) returns
+    unchanged (its ``type`` is re-looked-up, mapping back to the same subclass).
+    """
+    if not isinstance(d, dict):
+        return d
+    cls = _BLOCK_TYPES.get(d.get("type"))  # type: ignore[arg-type]
+    if cls is None:
+        return d
+    if type(d) is cls:
+        return d
+    return cls(d)
 
 
 class ToolMessage(dict):

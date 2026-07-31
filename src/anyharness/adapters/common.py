@@ -2272,6 +2272,8 @@ def _parse_messages_json(data: dict) -> tuple[str, str, int, int, list[dict]]:
         out_tok = None
     in_tok = int(in_tok) if isinstance(in_tok, (int, float)) and in_tok is not None else 0
     out_tok = int(out_tok) if isinstance(out_tok, (int, float)) and out_tok is not None else 0
+    from anyharness.adapters._common import block_from_dict  # local: _common imports common
+    blocks = [block_from_dict(b) for b in blocks]
     return text, stop_reason or "", in_tok, out_tok, blocks
 
 
@@ -2353,7 +2355,8 @@ async def _consume_messages_sse(response: aiohttp.ClientResponse) -> tuple[str, 
                     in_tokens = int(usage["input_tokens"])
                 if usage.get("output_tokens") is not None:
                     out_tokens = int(usage["output_tokens"])
-    ordered_blocks = [blocks[i] for i in block_order if i in blocks]
+    from anyharness.adapters._common import block_from_dict  # local: _common imports common
+    ordered_blocks = [block_from_dict(blocks[i]) for i in block_order if i in blocks]
     return "".join(text_parts), stop_reason, in_tokens, out_tokens, ordered_blocks
 
 

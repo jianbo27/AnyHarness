@@ -15,7 +15,7 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters._common import ToolMessage
+from anyharness.adapters._common import ToolMessage, block_from_dict
 from anyharness.adapters.common import _DelegatingDownstream, tool_call_dict
 
 
@@ -261,6 +261,7 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
         stop_reason = "max_tokens"
     else:
         stop_reason = "end_turn"
+    blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 
 

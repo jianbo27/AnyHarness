@@ -15,7 +15,7 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters._common import ToolMessage, _sse_stream
+from anyharness.adapters._common import ToolMessage, _sse_stream, block_from_dict
 from anyharness.adapters.common import _DelegatingDownstream
 
 
@@ -86,6 +86,7 @@ def chat_response_to_blocks(response: Any) -> tuple[list[dict], str]:
         stop_reason = "max_tokens"
     else:
         stop_reason = "end_turn"
+    blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 
 

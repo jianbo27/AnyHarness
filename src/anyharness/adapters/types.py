@@ -68,6 +68,7 @@ __all__ = [
     "ResponsesUpStreamRequest",
     "SglangUpStreamRequest",
     "MintUpStreamRequest",
+    "TinkerUpStreamRequest",
     "CompletionsUpStreamRequest",
     "UpStreamResponse",
     "MessagesUpStreamResponse",
@@ -75,6 +76,7 @@ __all__ = [
     "ResponsesUpStreamResponse",
     "SglangUpStreamResponse",
     "MintUpStreamResponse",
+    "TinkerUpStreamResponse",
     "CompletionsUpStreamResponse",
 ]
 
@@ -386,6 +388,14 @@ class MintUpStreamRequest(SamplingUpStreamRequest):
     mode = "mint-slash-asample"
 
 
+class TinkerUpStreamRequest(SamplingUpStreamRequest):
+    """``UPSTREAM_MODE=tinker-slash-asample``: Thinking Machines native asample,
+    6-step PJWT protocol (client/config -> auth/token -> create_session ->
+    create_sampling_session -> asample -> retrieve_future). Token-in token-out."""
+
+    mode = "tinker-slash-asample"
+
+
 class CompletionsUpStreamRequest(SamplingUpStreamRequest):
     """``UPSTREAM_MODE=vllm-slash-completions``: /v1/completions with a
     token-id prompt. Token-in token-out."""
@@ -484,6 +494,13 @@ class MintUpStreamResponse(SamplingUpStreamResponse):
     """mint upstream output: real output_ids + logprobs."""
 
     mode = "mint-slash-asample"
+
+
+class TinkerUpStreamResponse(SamplingUpStreamResponse):
+    """tinker (Thinking Machines) upstream output: real output_ids + logprobs.
+    No output top-k (TM's asample returns only the chosen token's logprob)."""
+
+    mode = "tinker-slash-asample"
 
 
 class CompletionsUpStreamResponse(SamplingUpStreamResponse):

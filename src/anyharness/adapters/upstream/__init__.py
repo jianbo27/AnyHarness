@@ -147,6 +147,37 @@ class SamplingParams:
         accepts the same SamplingParams fields as Mint)."""
         return self.to_mint()
 
+    @classmethod
+    def for_turn(
+        cls,
+        prompt_ids: list[int],
+        body: dict,
+        session: "Session",
+        adapter: "BaseAdapter",
+    ) -> tuple["SamplingParams", bool]:
+        """Build the SamplingParams for one upstream turn, centralizing the
+        from_body parse + context-budget clamp that every call_* backend repeats.
+
+        Returns ``(sp, over_budget)``: ``sp`` is the parsed SamplingParams with
+        ``max_tokens`` clamped to the remaining context budget; ``over_budget`` is
+        True when the prompt already exceeds ``session.max_context_tokens`` (the
+        caller short-circuits with an empty length-finished TurnRecord in that
+        case — the return *shape* differs per backend, so this method flags the
+        condition rather than building the record).
+        """
+        sp = cls.from_body(
+            body, session,
+            max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys,
+        )
+        over_budget = False
+        if session.max_context_tokens > 0:
+            remaining_context = session.max_context_tokens - len(prompt_ids)
+            if remaining_context <= 0:
+                over_budget = True
+            else:
+                sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+        return sp, over_budget
+
 
 @dataclasses.dataclass(frozen=True)
 class SamplingResult:
@@ -511,20 +542,13 @@ async def call_sglang_generate(
     Module-level (not a method) so tests can monkeypatch it.
     """
     logger = adapter.logger
-    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
-
-    if session.max_context_tokens > 0:
-        remaining_context = session.max_context_tokens - len(prompt_ids)
-        if remaining_context <= 0:
-            logger.warning(
-                "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
-                adapter.log_prefix,
-                session_id,
-                len(prompt_ids),
-                session.max_context_tokens,
-            )
-            return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
-        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+    sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
+    if over_budget:
+        logger.warning(
+            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
+            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
+        )
+        return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
 
     sglang_url = adapter.sglang_url
     rid = uuid.uuid4().hex
@@ -617,19 +641,13 @@ async def call_completions(
         api_key = api_key[7:]
     model = cfg.model or "qwen3-9b"
 
-    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
-
-    # context budget enforcement mirrors sglang: a prompt already over budget does
-    # not hit the network.
-    if session.max_context_tokens > 0:
-        remaining_context = session.max_context_tokens - len(prompt_ids)
-        if remaining_context <= 0:
-            logger.warning(
-                "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
-                adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
-            )
-            return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
-        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+    sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
+    if over_budget:
+        logger.warning(
+            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
+            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
+        )
+        return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
     completions_sp = sp.to_completions()
 
     want_logprobs = cfg.logprobs
@@ -806,18 +824,14 @@ async def call_mint_sample(
     cfg = adapter.config.mint
     base = (cfg.base_url or "").rstrip("/")
     api_key = cfg.api_key or ""
-    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
+    sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
     _warn_if_tokenizer_mismatched(adapter, session_id)
-
-    if session.max_context_tokens > 0:
-        remaining_context = session.max_context_tokens - len(prompt_ids)
-        if remaining_context <= 0:
-            logger.warning(
-                "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
-                adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
-            )
-            return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
-        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+    if over_budget:
+        logger.warning(
+            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
+            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
+        )
+        return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
 
     # Per-adapter cached protocol state (sampling_session_id + seq counter).
     st = adapter._mint_state
@@ -1033,18 +1047,14 @@ async def call_tinker_sample(
     # base_url is the host root (e.g. .../services/tinker-prod); the 6 endpoints
     # all live under /api/v1 (mirrors the official SDK's base_url convention).
     base = (cfg.base_url or "").rstrip("/") + "/api/v1"
-    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
+    sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
     _warn_if_tokenizer_mismatched(adapter, session_id)
-
-    if session.max_context_tokens > 0:
-        remaining_context = session.max_context_tokens - len(prompt_ids)
-        if remaining_context <= 0:
-            logger.warning(
-                "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
-                adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
-            )
-            return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
-        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+    if over_budget:
+        logger.warning(
+            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
+            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
+        )
+        return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
 
     # Per-adapter cached protocol state (JWT + sampling_session_id + seq counter).
     st = adapter._tinker_state  # populated by _build_upstream on construction

@@ -28,8 +28,16 @@ from aiohttp import web
 
 from anyharness.parsing import parse_model_output
 from anyharness.trajectory import MASK_LOGPROB, TopkLogprobs, TrajectoryManager, TurnRecord
+from anyharness.adapters.types import (
+    ChatDownStreamResponse,
+    MessagesDownStreamResponse,
+    ResponsesDownStreamResponse,
+    MidStreamRequest,
+    MidStreamResponse,
+    make_downstream_request,
+)
 
-__all__ = ["TurnRecord"]
+__all__ = ["TurnRecord", "MidStreamRequest", "MidStreamResponse"]
 
 # anthropic-beta flags Claude Code sends that Bedrock-backed gateways (lsai)
 # reject wholesale (one bad flag -> 400 for the whole request). Measured
@@ -919,16 +927,30 @@ class BaseAdapter:
         tools_schema: list[dict] | None = None,
         inbound_auth: dict | None = None,
         downstream_format: str = "messages",
+        mid: MidStreamRequest | None = None,
     ) -> SamplingResult:
         """Forward one turn to the configured upstream backend.
 
         ``inbound_auth`` and ``downstream_format`` are per-turn locals (not
         instance state) so concurrent requests don't clobber each other across
         the await.
+
+        When ``mid`` (a :class:`~anyharness.adapters.types.MidStreamRequest`) is
+        given it is the single typed carrier for the whole call; the legacy
+        keyword arguments are unpacked from it so callers may pass either form.
         """
+        if mid is None:
+            mid = MidStreamRequest(
+                translated=translated or [],
+                tools_schema=tools_schema,
+                body=body,
+                prompt_ids=prompt_ids,
+                inbound_auth=inbound_auth or {},
+                downstream_format=downstream_format,
+            )
         result = await self.upstream.sample(
-            translated or [], tools_schema, body, session, session_id,
-            inbound_auth=inbound_auth or {}, downstream_format=downstream_format,
+            mid.translated, mid.tools_schema, mid.body, session, session_id,
+            inbound_auth=mid.inbound_auth, downstream_format=mid.downstream_format,
         )
         return result
 
@@ -1631,7 +1653,13 @@ class BaseAdapter:
         self.inflight.setdefault(sid, set()).add(task)
         t0 = time.monotonic()
         try:
-            translated, tools_schema = downstream.translate(body)
+            # --- DownStreamRequest: wrap the inbound body + its format tag ----
+            # The format tag is resolved once here (single isinstance dispatch
+            # via make_downstream_request); the pipeline never branches on a
+            # format string after this. translate() delegates to the downstream
+            # object that already owns the wire-specific translation.
+            ds_req = make_downstream_request(downstream, body)
+            translated, tools_schema = ds_req.translate()
             prompt_ids = (
                 _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
                 if tok is not None else []
@@ -1658,21 +1686,30 @@ class BaseAdapter:
                 if kept:
                     inbound_auth["anthropic-beta"] = ",".join(kept)
             # messages-mode forwards the body verbatim, which is only valid when the
-            # downstream body is already Anthropic-shaped. Record the inbound wire
-            # format so _call_messages_upstream can translate when it is not.
-            from anyharness.adapters.messages import MessagesDownstream
-            from anyharness.adapters.chat import ChatDownstream
-            downstream_format = (
-                "messages" if isinstance(downstream, MessagesDownstream) else
-                "chat" if isinstance(downstream, ChatDownstream) else
-                "responses"
+            # downstream body is already Anthropic-shaped. The format tag on
+            # ds_req records the inbound wire format so _call_messages_upstream can
+            # translate when it is not.
+            downstream_format = ds_req.format
+            # --- MidStreamRequest: the single typed carrier for the upstream call -
+            mid = MidStreamRequest(
+                translated=translated,
+                tools_schema=tools_schema,
+                body=body,
+                prompt_ids=prompt_ids,
+                inbound_auth=inbound_auth,
+                downstream_format=downstream_format,
             )
             result = await self._call_upstream(
-                prompt_ids, s, body, sid,
-                translated=translated, tools_schema=tools_schema,
-                inbound_auth=inbound_auth, downstream_format=downstream_format,
+                mid.prompt_ids, s, mid.body, sid,
+                translated=mid.translated, tools_schema=mid.tools_schema,
+                inbound_auth=mid.inbound_auth, downstream_format=mid.downstream_format,
+                mid=mid,
             )
-            turn = result.turn
+            # --- MidStreamResponse: the upstream outcome the pipeline consumes ----
+            # Distinct from UpStreamResponse/SamplingResult: this is the pipeline
+            # view (turn + content_blocks + usage + top_logprobs).
+            mid_resp = MidStreamResponse.from_result(result)
+            turn = mid_resp.turn
 
             raw_output = (
                 tok.decode(turn.output_ids, skip_special_tokens=False)
@@ -1691,8 +1728,8 @@ class BaseAdapter:
             # (and thus the SFT dump). Token-level backends (sglang/tinker) have no
             # blocks and fall through to the parsed reply (unchanged). The branch is
             # on the result shape, not on the upstream_mode string.
-            if result.content_blocks:
-                reply = self._reply_from_content_blocks(result.content_blocks, turn.finish_reason, tools_schema)
+            if mid_resp.content_blocks:
+                reply = self._reply_from_content_blocks(mid_resp.content_blocks, turn.finish_reason, tools_schema)
             else:
                 reply = self._build_reply(parsed, turn.finish_reason, translated, tools_schema)
             turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
@@ -1700,18 +1737,23 @@ class BaseAdapter:
             # Truthful usage: message-level backends report the upstream's own token counts
             # (server-rendered). Token-level backends (sglang/tinker) leave usage None
             # and fall back to the locally-rendered prompt_ids / output_ids length.
-            if result.usage:
-                in_tok = int(result.usage.get("input_tokens") or len(prompt_ids))
-                out_tok = int(result.usage.get("output_tokens") or len(turn.output_ids))
+            if mid_resp.usage:
+                in_tok = int(mid_resp.usage.get("input_tokens") or len(prompt_ids))
+                out_tok = int(mid_resp.usage.get("output_tokens") or len(turn.output_ids))
             else:
                 in_tok, out_tok = len(prompt_ids), len(turn.output_ids)
             stream = body.get("stream") is True or "text/event-stream" in request.headers.get("Accept", "")
 
+            # --- DownStreamResponse: wrap the reply + token counts + stream flag,
+            # then render via the downstream's respond (single source of truth) ----
+            ds_resp = self._build_downstream_response(
+                downstream, reply, in_tok, out_tok, stream
+            )
             # Flush the response before recording the trajectory: a client that
             # disconnected during generation makes _respond raise here, and we
             # must not record a turn the client never received.
             try:
-                response = await downstream.respond(request, body, reply, in_tok, out_tok, stream)
+                response = await ds_resp.render(request, body)
             except (ConnectionResetError, asyncio.CancelledError) as e:
                 self.logger.warning(
                     "[%s] sid=%s client disconnected before response flush: %s after %.1fs",
@@ -1743,6 +1785,33 @@ class BaseAdapter:
             return response
         finally:
             self.inflight.get(sid, set()).discard(task)
+
+    def _build_downstream_response(
+        self,
+        downstream: Any,
+        reply: Reply,
+        in_tok: int,
+        out_tok: int,
+        stream: bool,
+    ) -> Any:
+        """Build the typed ``DownStreamResponse`` for the inbound wire format.
+
+        Single ``isinstance`` dispatch at the response boundary (mirrors
+        :func:`make_downstream_request` at the request boundary); the returned
+        object's ``render`` delegates to ``downstream.respond`` so rendering
+        stays in the per-protocol module — byte-identical to the previous direct
+        ``downstream.respond(...)`` call.
+        """
+        # Lazy import: the impl classes live in the per-protocol modules which
+        # import common, so a top-level import here would cycle.
+        from anyharness.adapters.messages import MessagesDownstream
+        from anyharness.adapters.chat import ChatDownstream
+
+        if isinstance(downstream, MessagesDownstream):
+            return MessagesDownStreamResponse(downstream, reply, in_tok, out_tok, stream)
+        if isinstance(downstream, ChatDownstream):
+            return ChatDownStreamResponse(downstream, reply, in_tok, out_tok, stream)
+        return ResponsesDownStreamResponse(downstream, reply, in_tok, out_tok, stream)
 
     def _capture_tools_schema(self, sid: str, tools_schema: list[dict] | None) -> None:
         """Remember the tools_schema the model saw this turn (first-wins).

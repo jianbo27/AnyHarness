@@ -285,7 +285,7 @@ class ChatUpstream(_DelegatingUpstream):
 
 
 class ResponsesUpstream(_DelegatingUpstream):
-    """``UPSTREAM_MODE=responses``: litellm.aresponses against the Responses API.
+    """``UPSTREAM_MODE=responses``: native aiohttp POST to /v1/responses.
     Block-level; no TITO token ids on this API."""
 
     message_level = True
@@ -1193,73 +1193,6 @@ class BaseAdapter:
             prompt_ids=[], output_ids=[], finish_reason=finish, output_log_probs=[]
         )
 
-    async def _call_responses_upstream_raw(
-        self,
-        kwargs: dict[str, Any],
-        base_url: str,
-        api_key: str,
-        session_id: str | None,
-        *,
-        litellm_error: Exception,
-    ) -> Any | None:
-        """Re-issue a Responses call as plain HTTP, bypassing litellm's validation.
-
-        Returns an object exposing ``.output`` / ``.status`` (what
-        ``responses_output_to_blocks`` reads via ``getattr``), or ``None`` when the
-        upstream genuinely failed and the original litellm error should surface.
-
-        This exists because litellm's ``ResponsesAPIResponse`` requires
-        ``created_at``; an upstream that omits it gets its 200 turned into an
-        ``APIError`` even though the body carries complete output. We only reach
-        here after litellm already raised, so the cost is one extra request on a
-        path that was otherwise about to fail the whole turn.
-        """
-        url = base_url.rstrip("/")
-        if not url.endswith("/responses"):
-            url = f"{url}/responses"
-        payload = {
-            k: v for k, v in kwargs.items()
-            if k not in ("api_base", "api_key", "extra_headers", "model")
-        }
-        # litellm takes "openai/<model>"; the wire wants the bare model name.
-        payload["model"] = str(kwargs.get("model", "")).split("/", 1)[-1]
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        headers.update(kwargs.get("extra_headers") or {})
-
-        try:
-            async with aiohttp.ClientSession() as sess:
-                async with sess.post(url, json=payload, headers=headers) as resp:
-                    text = await resp.text()
-                    if resp.status >= 400:
-                        self.logger.warning(
-                            "[%s] sid=%s responses raw fallback got HTTP %s: %s",
-                            self.log_prefix, session_id, resp.status, text[:200],
-                        )
-                        return None
-                    data = json.loads(text)
-        except Exception as exc:  # network / JSON failure: surface the original
-            self.logger.warning(
-                "[%s] sid=%s responses raw fallback failed: %s", self.log_prefix, session_id, exc
-            )
-            return None
-
-        if not isinstance(data, dict) or "output" not in data:
-            return None
-
-        missing = sorted(
-            f for f in ("created_at",) if f not in data
-        )
-        self.logger.warning(
-            "[%s] sid=%s Responses upstream is missing %s, which litellm requires "
-            "(%s: %s); parsed the 200 directly instead. Output is intact; this only "
-            "bypasses litellm's schema validation.",
-            self.log_prefix, session_id, missing or "required field(s)",
-            type(litellm_error).__name__, str(litellm_error)[:120],
-        )
-        return _AttrView(data)
-
     async def _call_responses_upstream(
         self,
         translated: list[dict],
@@ -1268,21 +1201,19 @@ class BaseAdapter:
         session: "Session",
         session_id: str | None,
     ) -> TurnRecord:
-        """Route one turn through litellm.aresponses (OpenAI Responses API).
+        """Route one turn to an OpenAI-compatible /v1/responses endpoint.
 
         responses mode targets vLLM's /v1/responses endpoint (the only one that
-        implements logprobs on the Responses API — SGLang's is still TODO). The
-        chat-completions hub shape is adapted to the Responses API input format,
-        the response is re-shaped to Anthropic content blocks, and logprobs are
-        extracted from output_text.logprobs.
+        implements logprobs on the Responses API). The chat-completions hub shape
+        is adapted to the Responses API input format, the response is re-shaped
+        to Anthropic content blocks, and logprobs are extracted from
+        output_text.logprobs.
 
         Env: ``SLIME_RESPONSES_BASE_URL``, ``SLIME_RESPONSES_API_KEY``,
         ``SLIME_RESPONSES_MODEL``. ``SLIME_RESPONSES_LOGPROBS=1`` enables
         ``include=["message.output_text.logprobs"]``;
         ``SLIME_RESPONSES_TOP_LOGPROBS=N`` sets top-k.
         """
-        import litellm
-
         from anyharness.adapters.responses import responses_output_to_blocks
 
         cfg = self.config.responses
@@ -1293,6 +1224,9 @@ class BaseAdapter:
             api_key = api_key[7:]
         if not base_url:
             raise RuntimeError("UPSTREAM_MODE=responses requires SLIME_RESPONSES_BASE_URL")
+        base_url = base_url.rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url = base_url + "/v1"
 
         # Responses API uses `input` (messages or string) instead of `messages`.
         include = []
@@ -1301,21 +1235,16 @@ class BaseAdapter:
             include.append("message.output_text.logprobs")
         top_k = cfg.top_logprobs
 
-        kwargs: dict[str, Any] = {
-            "model": f"openai/{model}",
+        payload: dict[str, Any] = {
+            "model": model,
             "input": translated,  # Responses API accepts chat messages as input
-            "api_base": base_url,
-            "api_key": api_key,
-            "stream": False,
         }
         if tools_schema:
             # Tools arrive in the OpenAI chat-completions shape
             # ({type:function, function:{name,description,parameters}}) because the
             # hub format is chat-shaped. The Responses API wants them FLAT
-            # ({type:function, name, description, parameters}) -- send the nested
-            # shape and the upstream silently ignores the tools, so the model
-            # answers in prose instead of emitting a function_call.
-            kwargs["tools"] = [
+            # ({type:function, name, description, parameters}).
+            payload["tools"] = [
                 {
                     "type": "function",
                     "name": t["function"]["name"],
@@ -1325,56 +1254,43 @@ class BaseAdapter:
                 for t in tools_schema
                 if isinstance(t, dict) and t.get("function")
             ]
-        # Forward sampling params (max_tokens -> max_output_tokens on the Responses
-        # API; temperature/top_p/top_k/stop). Previously only max_tokens was
-        # forwarded — temperature/top_p/stop were silently dropped.
         sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
-        kwargs["max_output_tokens"] = int(sp.max_tokens)
+        payload["max_output_tokens"] = int(sp.max_tokens)
         if sp.temperature is not None:
-            kwargs["temperature"] = sp.temperature
+            payload["temperature"] = sp.temperature
         if sp.top_p is not None:
-            kwargs["top_p"] = sp.top_p
+            payload["top_p"] = sp.top_p
         if sp.top_k is not None:
-            kwargs["top_k"] = sp.top_k
+            payload["top_k"] = sp.top_k
         if sp.stop is not None:
-            kwargs["stop"] = sp.stop
+            payload["stop"] = sp.stop
         if include:
-            kwargs["include"] = include
+            payload["include"] = include
         if top_k > 0:
-            kwargs["top_logprobs"] = top_k
+            payload["top_logprobs"] = top_k
+
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
-        if extra:
-            kwargs["extra_headers"] = extra
+        headers.update(extra)
 
-        try:
-            response = await litellm.aresponses(**kwargs)
-        except Exception as exc:
-            # litellm validates the payload against its own ResponsesAPIResponse
-            # model, which requires `created_at` -- a field several Responses-API
-            # implementations omit. Such an upstream returns a perfectly usable 200
-            # that litellm still raises on, so retry once over plain HTTP and parse
-            # the body ourselves rather than failing the turn.
-            response = await self._call_responses_upstream_raw(
-                kwargs, base_url, api_key, session_id, litellm_error=exc
-            )
-            if response is None:
-                self.logger.warning(
-                    "[%s] sid=%s responses upstream failed: %s", self.log_prefix, session_id, exc
-                )
-                raise
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.post(f"{base_url}/responses", json=payload, headers=headers) as resp:
+                if resp.status >= 400:
+                    text = await resp.text()
+                    raise RuntimeError(f"responses upstream {resp.status}: {text[:400]}")
+                data = await resp.json(content_type=None)
 
+        response = _AttrView(data)
         blocks, stop_reason = responses_output_to_blocks(response)
         self._last_content_blocks = blocks
-        # Surface the upstream's own usage (Responses API usage: input_tokens/
-        # output_tokens). Works for both the litellm pydantic response and the
-        # _AttrView fallback (getattr falls through to the parsed dict).
-        u = getattr(response, "usage", None)
-        if u is not None:
+        u = data.get("usage")
+        if isinstance(u, dict):
             self._last_usage = {
-                "input_tokens": getattr(u, "input_tokens", None)
-                if not isinstance(u, dict) else u.get("input_tokens"),
-                "output_tokens": getattr(u, "output_tokens", None)
-                if not isinstance(u, dict) else u.get("output_tokens"),
+                "input_tokens": u.get("input_tokens"),
+                "output_tokens": u.get("output_tokens"),
             }
 
         # extract logprobs from output_text.logprobs (if requested)
@@ -1396,6 +1312,7 @@ class BaseAdapter:
         # token-id field, so captured logprobs are always dropped here rather than
         # paired with re-derived ids. Passing None keeps that explicit (and logged).
         output_log_probs = []  # Responses API exposes no token ids; no logprobs.
+        output_ids = []
 
         finish = {
             "max_tokens": "length",

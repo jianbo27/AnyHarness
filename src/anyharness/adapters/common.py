@@ -239,18 +239,6 @@ class ServerUpstream:
     ) -> SamplingResult:
         raise NotImplementedError
 
-    async def sample(
-        self,
-        messages: list[dict],
-        tools_schema: list[dict] | None,
-        body: dict,
-        session: "Session",
-        session_id: str | None,
-        *,
-        inbound_auth: dict | None = None,
-        downstream_format: str = "messages",
-    ) -> SamplingResult: ...
-
 
 def _sglang_topk_to_typed(
     raw: list | None, k: int

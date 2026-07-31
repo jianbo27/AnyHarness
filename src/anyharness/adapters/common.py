@@ -273,25 +273,12 @@ class ChatUpstream(_DelegatingUpstream):
         self._a._last_usage = None
         # The Responses API uses FLAT tool shape ({type:function, name, parameters});
         # the chat upstream (litellm/vLLM) needs NESTED ({type:function,
-        # function:{name,parameters}}). Normalize once here so both paths match.
+        # function:{name,parameters}}). Normalize once here.
         tools_schema = _nest_tools(tools_schema)
-        # litellm 1.88 rejects the standard tool_calls[].type="function" shape on
-        # vLLM 0.26 (expects a non-standard CustomToolCallParam). Route any request
-        # that replays a tool_call through plain HTTP, bypassing the validator.
-        has_tool_replay = any(
-            isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
-            for m in messages
-        )
-        if has_tool_replay:
-            raw = await self._a._call_chat_upstream_raw(messages, tools_schema, body, session_id)
-            from anyharness.trajectory import SampledSequence, TurnRecord
-            turn = TurnRecord(
-                prompt_ids=[],
-                output_ids=raw["output_ids"],
-                finish_reason=raw["stop_reason"],
-                output_log_probs=raw["output_log_probs"],
-            )
-            return SamplingResult(turn=turn, content_blocks=raw["blocks"], usage=raw["usage"])
+        # Chat is message-level only: litellm returns text/tool_use blocks, no
+        # token ids or logprobs (token-level data comes from sglang /
+        # vllm-slash-completions / tinker). Both tool-free and tool-call-replay
+        # turns go through the single litellm path.
         turn = await self._a._call_chat_upstream(messages, tools_schema, body, session, session_id)
         return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
                                usage=self._a._last_usage)
@@ -723,28 +710,6 @@ def manager_finish_reason(tool_uses: list[dict], raw_finish: str) -> str:
     return "tool_calls" if tool_uses else (raw_finish or "stop")
 
 
-def _extract_upstream_token_ids(choice: Any) -> list[int] | None:
-    """Pull the upstream's own generated token ids off a chat-completions choice.
-
-    vLLM >= 0.10.2 returns them on the OpenAI-compatible endpoint when the request
-    sets ``return_token_ids: true`` (field ``token_ids`` on the choice; the prompt
-    side arrives as ``prompt_token_ids``). These are the ids the server actually
-    sampled, which is the only TITO-safe source: token ids must never be
-    reconstructed by re-encoding decoded text or by looking token *strings* back
-    up in a vocab, because tokenization is not injective and the recovered
-    sequence may differ from what the policy produced.
-
-    Returns ``None`` when the upstream did not supply ids (not vLLM, too old, or
-    the flag was rejected). Callers must drop logprobs in that case rather than
-    fall back to reconstruction.
-    """
-    for holder in (choice, getattr(choice, "model_extra", None) or {}):
-        ids = holder.get("token_ids") if isinstance(holder, dict) else getattr(holder, "token_ids", None)
-        if isinstance(ids, list) and ids and all(isinstance(i, int) for i in ids):
-            return list(ids)
-    return None
-
-
 class BaseAdapter:
     """Base HTTP adapter: session lifecycle plus the shared one-turn pipeline.
 
@@ -1116,207 +1081,6 @@ class BaseAdapter:
             output_log_probs=[],
         ), content_blocks
 
-    def _pair_logprobs_with_upstream_ids(
-        self,
-        token_ids: list[int] | None,
-        log_probs: list[float],
-        *,
-        session_id: str | None,
-        mode: str,
-    ) -> tuple[list[int], list[float]]:
-        """Pair captured logprobs with the upstream's own token ids, or drop both.
-
-        ``record_turn`` asserts ``len(output_log_probs) == len(output_ids)``, so
-        logprobs are only usable alongside exactly one id per value — and TITO
-        requires those ids be the ones the server sampled, not ids recovered from
-        decoded text or from vocab lookups of token strings (tokenization is not
-        injective, so a recovered sequence can differ from what the policy
-        produced, silently training on tokens it never generated).
-
-        Returns ``([], [])`` when the upstream supplied no ids or the counts
-        disagree. Dropping is deliberate: there is no safe reconstruction, and
-        message-level SFT is strictly better than token-level data that is subtly
-        wrong. Enable ids by pointing ``chat`` mode at vLLM >= 0.10.2, or use
-        ``UPSTREAM_MODE=sglang`` whose ``/generate`` path is natively token-in
-        token-out.
-        """
-        if not log_probs:
-            return [], []
-        if not token_ids:
-            self.logger.warning(
-                "[%s] sid=%s %s upstream returned %d logprobs but no token_ids "
-                "(needs vLLM >= 0.10.2 honouring return_token_ids); dropping "
-                "logprobs — re-deriving ids would violate token-in-token-out",
-                self.log_prefix, session_id, mode, len(log_probs),
-            )
-            return [], []
-        if len(token_ids) != len(log_probs):
-            self.logger.warning(
-                "[%s] sid=%s %s upstream token_ids (%d) and logprobs (%d) disagree; "
-                "dropping both rather than emit a misaligned pair",
-                self.log_prefix, session_id, mode, len(token_ids), len(log_probs),
-            )
-            return [], []
-        return token_ids, log_probs
-
-    async def _chat_upstream_token_ids_and_logprobs(
-        self, base_url: str, api_key: str, kwargs: dict, session_id: str | None
-    ) -> tuple[list[int] | None, list[float] | None]:
-        """Re-issue the chat call over plain HTTP to recover ids AND logprobs together.
-
-        litellm <= 1.88 keeps ``extra_body`` nested, so vLLM (>=0.10.2) returns
-        ``token_ids: None`` even with the flag set. We reach here only when the
-        litellm path already returned logprobs but no ids. Re-issuing over plain
-        HTTP with ``return_token_ids`` at the top level returns BOTH token_ids and
-        logprobs from the SAME response — critical for alignment, because logprobs
-        (from the litellm call) and ids (from a separate call) can differ in length
-        when generation is non-deterministic (reasoning tokens). Using the raw
-        response's own paired logprobs guarantees ``len(ids) == len(logprobs)``.
-        """
-        if not base_url:
-            return None, None
-        url = base_url.rstrip("/")
-        if not url.endswith("/chat/completions"):
-            url = f"{url}/chat/completions"
-        payload = {
-            k: v for k, v in kwargs.items()
-            if k not in ("api_base", "api_key", "extra_headers", "extra_body", "model")
-        }
-        payload["model"] = str(kwargs.get("model", "")).split("/", 1)[-1]
-        payload["return_token_ids"] = True  # top-level, the only place vLLM reads it
-        if kwargs.get("logprobs"):
-            payload["logprobs"] = True
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        headers.update(kwargs.get("extra_headers") or {})
-        try:
-            async with aiohttp.ClientSession() as sess:
-                async with sess.post(url, json=payload, headers=headers) as resp:
-                    if resp.status >= 400:
-                        return None, None
-                    data = json.loads(await resp.text())
-        except Exception:
-            return None, None
-        choice = (data.get("choices") or [{}])[0]
-        ids = choice.get("token_ids")
-        ids = list(ids) if isinstance(ids, list) and ids and all(isinstance(i, int) for i in ids) else None
-        # logprobs from the SAME response (OpenAI shape: choices[0].logprobs.content)
-        lp_entries = (choice.get("logprobs") or {}).get("content") or []
-        lps = [float(e["logprob"]) for e in lp_entries if isinstance(e, dict) and e.get("logprob") is not None] or None
-        if ids is not None:
-            self.logger.info(
-                "[%s] sid=%s recovered %d token ids + %d logprobs via raw HTTP "
-                "(litellm extra_body not flattened); ids now TITO-safe",
-                self.log_prefix, session_id, len(ids), len(lps or []),
-            )
-        return ids, lps
-
-    async def _call_chat_upstream_raw(
-        self,
-        translated: list[dict],
-        tools_schema: list[dict] | None,
-        body: dict,
-        session_id: str | None,
-    ) -> dict:
-        """POST /chat/completions over plain HTTP, bypassing litellm's request validator.
-
-        litellm 1.88's request-body validator rejects the OpenAI-standard
-        ``tool_calls[].type == "function"`` shape on vLLM 0.26 (expects a
-        non-standard ChatCompletionMessageCustomToolCallParam). So any chat
-        request that replays an assistant tool_call — every post-tool agentic
-        turn — must bypass litellm. This issues the call directly and parses the
-        same response shape litellm would have returned, in ONE request, so
-        token_ids and logprobs are paired (same-response, TITO-safe).
-
-        Returns a dict with: blocks, stop_reason, usage, output_ids, output_log_probs.
-        """
-        from anyharness.adapters.chat import chat_response_to_blocks
-
-        cfg = self.config.chat
-        base_url = cfg.base_url or ""
-        base_url = base_url.rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url = base_url + "/v1"
-        api_key = cfg.api_key or self._inbound_auth.get("authorization") or ""
-        if api_key.lower().startswith("bearer "):
-            api_key = api_key[7:]
-        model = cfg.model or "gpt-4o"
-        args_as_dict = cfg.args_as_dict
-        wire_messages = translated if args_as_dict else _stringify_tool_call_args(translated)
-        # vLLM 0.26 requires every tool_call to carry an `id` (and the following
-        # tool message a matching `tool_call_id`). The tree's tool_call_dict drops
-        # the wire id on purpose (for dict-equality matching), so re-synthesize one
-        # per assistant tool_call and pair it onto the following tool messages —
-        # positionally, like hub_to_anthropic does for the messages upstream.
-        wire_messages = _ensure_tool_call_ids(wire_messages)
-
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": wire_messages,
-            "stream": False,
-        }
-        if tools_schema:
-            payload["tools"] = tools_schema
-        if body.get("max_tokens"):
-            payload["max_tokens"] = int(body["max_tokens"])
-        want_logprobs = cfg.logprobs
-        if want_logprobs:
-            payload["logprobs"] = True
-            top_k = cfg.top_logprobs
-            if top_k > 0:
-                payload["top_logprobs"] = top_k
-        payload["return_token_ids"] = True  # top-level, the only place vLLM reads it
-
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
-        headers.update(extra)
-        url = f"{base_url}/chat/completions"
-
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=900)) as sess:
-            async with sess.post(url, json=payload, headers=headers) as resp:
-                if resp.status >= 400:
-                    text = await resp.text()
-                    raise RuntimeError(f"chat raw upstream {resp.status}: {text[:400]}")
-                data = await resp.json(content_type=None)
-
-        choice = (data.get("choices") or [{}])[0]
-        # build a litellm-shaped object so chat_response_to_blocks works
-        blocks, stop_reason = chat_response_to_blocks(_AttrView(data))
-
-        u = data.get("usage")
-        usage = None
-        if isinstance(u, dict):
-            usage = {
-                "input_tokens": u.get("prompt_tokens"),
-                "output_tokens": u.get("completion_tokens"),
-            }
-
-        output_ids: list[int] = []
-        output_log_probs: list[float] = []
-        if want_logprobs:
-            ids = choice.get("token_ids")
-            if isinstance(ids, list) and ids:
-                output_ids = [int(i) for i in ids]
-            lp_entries = (choice.get("logprobs") or {}).get("content") or []
-            output_log_probs = [float(e["logprob"]) for e in lp_entries
-                                 if isinstance(e, dict) and e.get("logprob") is not None]
-            if output_log_probs and len(output_log_probs) != len(output_ids):
-                self.logger.warning(
-                    "[%s] sid=%s chat raw ids (%d) != logprobs (%d); dropping logprobs",
-                    self.log_prefix, session_id, len(output_ids), len(output_log_probs))
-                output_log_probs = []
-
-        return {
-            "blocks": blocks,
-            "stop_reason": stop_reason,
-            "usage": usage,
-            "output_ids": output_ids,
-            "output_log_probs": output_log_probs,
-        }
-
     async def _call_chat_upstream(
         self,
         translated: list[dict],
@@ -1334,8 +1098,9 @@ class BaseAdapter:
         :func:`chat_response_to_blocks`, stashed on ``self._last_content_blocks``
         so ``_run_turn``'s messages-mode reply path builds the manager_message
         (with tool_calls / reasoning_content) and renders the Anthropic response
-        back to Claude Code. Message-level SFT by default; ``SLIME_CHAT_LOGPROBS=1``
-        adds per-token logprobs when a tokenizer can align them to ids.
+        back to Claude Code. Message-level only (no token ids / logprobs); use
+        ``vllm-slash-completions`` / ``sglang-slash-generate`` / ``tinker-slash-asample``
+        for token-level data.
 
         Env: ``SLIME_CHAT_BASE_URL``, ``SLIME_CHAT_API_KEY``, ``SLIME_CHAT_MODEL``
         (e.g. an OpenAI-compatible gateway). Auth from the inbound request
@@ -1400,21 +1165,6 @@ class BaseAdapter:
         if extra:
             kwargs["extra_headers"] = extra
 
-        # Request logprobs from the chat upstream (vLLM + SGLang /v1/chat/completions
-        # both support logprobs=True + top_logprobs). Disabled by default; enable via
-        # SLIME_CHAT_LOGPROBS=1 (sets logprobs=True) + SLIME_CHAT_TOP_LOGPROBS=N (top-k).
-        if cfg.logprobs:
-            kwargs["logprobs"] = True
-            top_k = cfg.top_logprobs
-            if top_k > 0:
-                kwargs["top_logprobs"] = top_k
-            # Ask the server for the token ids it sampled (vLLM >= 0.10.2). This is
-            # the only TITO-safe way to align logprobs to ids; without it the
-            # logprobs get dropped below. Passed via extra_body since it is a vLLM
-            # extension, not an OpenAI field. Note vllm#27482: return_token_ids can
-            # drop tokens on *streaming* tool calls — this path is non-streaming.
-            kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "return_token_ids": True}
-
         try:
             response = await litellm.acompletion(**kwargs)
         except Exception as exc:
@@ -1433,47 +1183,8 @@ class BaseAdapter:
                 "output_tokens": getattr(u, "completion_tokens", None),
             }
 
-        # Extract per-token logprobs from the chat response (OpenAI shape:
-        # choices[0].logprobs.content = [{token, logprob, top_logprobs:[...]}]).
-        # Pack into output_log_probs for the TurnRecord. top_logprobs_num on the
-        # TurnRecord is left to the sglang path; chat stores the sampled-token
-        # logprob only (sufficient for GRPO; top-k is in the response object if needed).
-        output_log_probs: list[float] = []
-        upstream_ids: list[int] | None = None
-        if cfg.logprobs:
-            try:
-                choice = response.choices[0]
-                lp = getattr(choice, "logprobs", None)
-                if lp and getattr(lp, "content", None):
-                    for entry in lp.content:
-                        lp_val = getattr(entry, "logprob", None)
-                        if lp_val is not None:
-                            output_log_probs.append(float(lp_val))
-                upstream_ids = _extract_upstream_token_ids(choice)
-            except (AttributeError, IndexError, TypeError):
-                pass  # upstream didn't return logprobs despite the request
-
-        # litellm <= 1.88 keeps ``extra_body`` nested instead of flattened to the
-        # top level, so vLLM (>=0.10.2) silently returns token_ids=None even with
-        # the flag set. Re-issue over plain HTTP with return_token_ids at the top
-        # level — and take the logprobs from the SAME response, so ids and
-        # logprobs are paired (the litellm call's logprobs can differ in length
-        # from a separately-sampled raw call when generation is non-deterministic).
-        if output_log_probs and not upstream_ids:
-            raw_ids, raw_lps = await self._chat_upstream_token_ids_and_logprobs(
-                base_url, api_key, kwargs, session_id
-            )
-            if raw_ids is not None:
-                upstream_ids = raw_ids
-                if raw_lps is not None:
-                    output_log_probs = raw_lps  # use the same-response logprobs
-
-        # record_turn asserts len(output_log_probs) == len(output_ids); ids must come
-        # from the upstream (TITO), never be re-derived here.
-        output_ids, output_log_probs = self._pair_logprobs_with_upstream_ids(
-            upstream_ids, output_log_probs, session_id=session_id, mode="chat"
-        )
-
+        # Chat is message-level only: no token ids, no logprobs. Token-level data
+        # comes from sglang-slash-generate / vllm-slash-completions / tinker.
         # map Anthropic stop_reason -> sglang finish_reason shape (tool_use->tool_calls etc.)
         finish = {
             "max_tokens": "length",
@@ -1482,7 +1193,7 @@ class BaseAdapter:
             "tool_use": "tool_calls",
         }.get(stop_reason, stop_reason or "stop")
         return TurnRecord(
-            prompt_ids=[], output_ids=output_ids, finish_reason=finish, output_log_probs=output_log_probs
+            prompt_ids=[], output_ids=[], finish_reason=finish, output_log_probs=[]
         )
 
     async def _call_responses_upstream_raw(
@@ -1687,9 +1398,7 @@ class BaseAdapter:
         # Same TITO requirement as the chat path: the Responses API exposes no
         # token-id field, so captured logprobs are always dropped here rather than
         # paired with re-derived ids. Passing None keeps that explicit (and logged).
-        output_ids, output_log_probs = self._pair_logprobs_with_upstream_ids(
-            None, output_log_probs, session_id=session_id, mode="responses"
-        )
+        output_log_probs = []  # Responses API exposes no token ids; no logprobs.
 
         finish = {
             "max_tokens": "length",

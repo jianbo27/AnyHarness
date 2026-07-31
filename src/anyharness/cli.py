@@ -17,9 +17,8 @@ Upstream mode is chosen by env ``UPSTREAM_MODE``:
 * ``messages``: adapter forwards to an arbitrary ``/v1/messages`` API upstream.
   Needs ``SLIME_MESSAGES_UPSTREAM_URL``; tokenizer is None.
 * ``chat``: adapter forwards to any OpenAI-compatible endpoint via litellm.
-  Needs ``SLIME_CHAT_BASE_URL``. ``SLIME_CHAT_LOGPROBS=1`` captures per-token
-  logprobs, which needs a vLLM >= 0.10.2 upstream (``return_token_ids``) to
-  supply the sampled token ids, plus ``MODEL_PATH``.
+  Needs ``SLIME_CHAT_BASE_URL``. Message-level only (no token ids / logprobs);
+  use ``vllm-slash-completions`` for token-level data.
 * ``responses``: same via the OpenAI Responses API. Needs
   ``SLIME_RESPONSES_BASE_URL``. Cannot capture logprobs (no token ids in that API).
 * ``completions``: native token-in token-out against a vLLM (or sglang
@@ -121,8 +120,6 @@ class Config:
             api_key=os.environ.get("SLIME_CHAT_API_KEY") or None,
             model=os.environ.get("SLIME_CHAT_MODEL") or None,
             args_as_dict=os.environ.get("SLIME_CHAT_ARGS_AS_DICT", "") == "1",
-            logprobs=os.environ.get("SLIME_CHAT_LOGPROBS") == "1",
-            top_logprobs=int(os.environ.get("SLIME_CHAT_TOP_LOGPROBS", "0") or "0"),
         )
         self.responses = SimpleNamespace(
             base_url=os.environ.get("SLIME_RESPONSES_BASE_URL") or None,
@@ -181,13 +178,6 @@ class Config:
             if not self.chat.base_url:
                 raise ValueError("SLIME_CHAT_BASE_URL is required in chat mode")
         # chat mode gets token ids from the upstream (vLLM return_token_ids); without
-        # a tokenizer we cannot even render, and logprobs would be silently dropped —
-        # a bad surprise to discover after a training run, so fail fast instead.
-        if self.upstream_mode == "chat" and self.chat.logprobs and not self.model_path:
-            raise ValueError(
-                "chat mode with SLIME_CHAT_LOGPROBS=1 requires MODEL_PATH; unset it "
-                "for message-level SFT only"
-            )
         if self.upstream_mode == "responses" and self.responses.logprobs:
             raise ValueError(
                 "responses mode cannot capture logprobs token-in-token-out: the "

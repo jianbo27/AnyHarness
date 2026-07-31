@@ -101,15 +101,15 @@ def test_chat_requires_base_url():
         _restore(saved)
 
 
-def test_chat_logprobs_needs_model_path():
+def test_chat_requires_base_url():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("chat", SLIME_CHAT_BASE_URL="http://x/v1", SLIME_CHAT_LOGPROBS="1")
-    os.environ.pop("MODEL_PATH", None)
+    _set_mode("chat")
+    os.environ.pop("SLIME_CHAT_BASE_URL", None)
     try:
-        with pytest.raises(ValueError, match="MODEL_PATH"):
+        with pytest.raises(ValueError, match="SLIME_CHAT_BASE_URL"):
             Config().validate()
-        os.environ["MODEL_PATH"] = "/m"
+        os.environ["SLIME_CHAT_BASE_URL"] = "http://x/v1"
         Config().validate()
     finally:
         _restore(saved)

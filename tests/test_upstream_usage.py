@@ -151,21 +151,21 @@ def test_result_usage_drives_token_counts():
     assert (in_tok, out_tok) == (19, 64)
 
 
-def test_token_level_message_level_false():
-    """sglang/tinker declare message_level False (token-level, no usage surfacing)."""
+def test_token_level_is_sampling_upstream():
+    """sglang/tinker are SamplingUpstream (token-level, no usage surfacing)."""
     from anyharness.adapters import MetaAdapter
 
     saved = _env("sglang-slash-generate")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url="http://127.0.0.1:1")
-        assert a.upstream.message_level is False
+        assert isinstance(a.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
     finally:
         _restore(saved)
     saved = _env("tinker-slash-asample", TINKER_BASE_URL="http://127.0.0.1:1",
                  TINKER_BASE_MODEL="m", MODEL_PATH="m")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
-        assert a.upstream.message_level is False
+        assert isinstance(a.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
     finally:
         _restore(saved)
 

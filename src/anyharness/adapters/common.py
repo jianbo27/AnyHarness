@@ -200,7 +200,6 @@ class SamplingUpstream:
     that only exists in Anthropic content blocks returned by ServerUpstream).
     """
 
-    message_level = False
 
     async def sample(
         self,
@@ -226,7 +225,6 @@ class ServerUpstream:
     preserving thinking signature + encrypted_content — no parse_model_output.
     """
 
-    message_level = True
 
     async def sample(
         self,
@@ -287,7 +285,7 @@ def _sglang_topk_to_typed(
 
 class _DelegatingSamplingUpstream(SamplingUpstream):
     """Base for token-level upstream impls: holds the adapter, delegates to its
-    ``call_*`` module functions. Inherits ``message_level=False`` from SamplingUpstream."""
+    ``call_*`` module functions. Token-level (inherits from SamplingUpstream)."""
 
     def __init__(self, adapter: "BaseAdapter") -> None:
         self._a = adapter
@@ -295,7 +293,7 @@ class _DelegatingSamplingUpstream(SamplingUpstream):
 
 class _DelegatingServerUpstream(ServerUpstream):
     """Base for block-level upstream impls: holds the adapter, delegates to its
-    ``_call_*_upstream`` methods. Inherits ``message_level=True`` from ServerUpstream
+    ``_call_*_upstream`` methods. Block-level (inherits from ServerUpstream)
     (block-level path with thinking signature + encrypted_content preservation)."""
 
     def __init__(self, adapter: "BaseAdapter") -> None:
@@ -306,7 +304,6 @@ class MessagesUpstream(_DelegatingServerUpstream):
     """``UPSTREAM_MODE=messages``: forward a /v1/messages body verbatim (or rebuilt
     from hub messages when the downstream wire is chat/responses). Block-level."""
 
-    message_level = True
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
@@ -321,7 +318,6 @@ class ChatUpstream(_DelegatingServerUpstream):
     """``UPSTREAM_MODE=chat``: native aiohttp POST to /v1/chat/completions.
     Message-level (text blocks only, no token ids/logprobs)."""
 
-    message_level = True
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
@@ -345,7 +341,6 @@ class ResponsesUpstream(_DelegatingServerUpstream):
     """``UPSTREAM_MODE=responses``: native aiohttp POST to /v1/responses.
     Block-level; no TITO token ids on this API."""
 
-    message_level = True
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
@@ -361,7 +356,6 @@ class SglangUpstream(_DelegatingSamplingUpstream):
     """``UPSTREAM_MODE=sglang``: native ``/generate`` with return_logprob.
     Token-level (real output_ids + logprobs); carries per-turn top-k."""
 
-    message_level = False
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
@@ -385,7 +379,6 @@ class TinkerUpstream(_DelegatingSamplingUpstream):
     """``UPSTREAM_MODE=tinker``: native ``/api/v1/asample`` + retrieve_future.
     Token-in token-out (real output_ids + logprobs)."""
 
-    message_level = False
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
@@ -408,7 +401,6 @@ class CompletionsUpstream(_DelegatingSamplingUpstream):
     the chat upstream's messages+tools-shape workarounds entirely.
     """
 
-    message_level = False
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
@@ -823,7 +815,7 @@ class BaseAdapter:
         self.upstream_mode = mode
         # The unified sampling backend (Protocol). Built once at construction: this is
         # the single place a mode string is read to pick an implementation — every
-        # later dispatch is through self.upstream.sample(...) / .message_level.
+        # later dispatch is through self.upstream.sample(...) + isinstance(self.upstream, ServerUpstream) at finish_session.
         self.upstream = self._build_upstream(mode)
         # The three inbound (downstream) wire formats, built once: per-route
         # selection (the route handler passes the right one into _run_turn) so
@@ -1567,7 +1559,7 @@ class BaseAdapter:
         # messages mode carries no tokens (output_ids == []): the token-level
         # get_trajectory would return [] -- and it pops the per-sid tree while
         # doing so, leaving nothing for a message-level fallback to read. So in
-        # message_level backends (messages/chat/responses) carry no tokens
+        # ServerUpstream backends (messages/chat/responses) carry no tokens
         # (output_ids == []): the token-level get_trajectory would return [] and
         # pop the per-sid tree while doing so, leaving nothing for a message-level
         # fallback. Branch to the message-level path BEFORE touching get_trajectory.

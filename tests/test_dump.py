@@ -71,7 +71,7 @@ def test_dump_samples_sft_empty(tmp_path):
     assert out == tmp_path
 
 
-def test_dump_samples_sft_message_level(tmp_path):
+def test_dump_samples_sft_server_level(tmp_path):
     s = _sample(prompt=[{"role": "user", "content": "hi"}],
                 response="hello", metadata={"tools": [{"name": "t"}]})
     dump_samples_sft([s], tmp_path)

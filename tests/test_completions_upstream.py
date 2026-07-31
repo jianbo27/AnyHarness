@@ -24,6 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from anyharness.adapters.common import SamplingUpstream
 from anyharness.adapters import common as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
@@ -247,19 +248,19 @@ def test_upstream_error_raises(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# CompletionsUpstream.sample: dispatch + message_level
+# CompletionsUpstream.sample: dispatch + isinstance
 # --------------------------------------------------------------------------- #
 
 
 def test_completions_is_token_level_and_routed(monkeypatch):
-    """message_level=False; sample() builds a SamplingResult through call_completions."""
+    """SamplingUpstream; sample() builds a SamplingResult through call_completions."""
     saved = _env()
     session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([7, 8])))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
-        assert adapter.upstream.message_level is False
+        assert isinstance(adapter.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
         r = asyncio.run(adapter.upstream.sample(
             [{"role": "user", "content": "hi"}], None, {"max_tokens": 4}, _Session(), "c-sid"))
     finally:

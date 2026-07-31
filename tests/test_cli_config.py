@@ -217,6 +217,10 @@ def test_load_tokenizer_optional_for_completions_without_model_path():
 
 
 def test_load_tokenizer_loads_for_sglang(monkeypatch):
+    # importorskip BEFORE _set_mode: without transformers this skips without ever
+    # touching os.environ, so a missing dep cannot leak SLIME_*_URL into later
+    # tests (which previously caused e2e's "host x:80" connection errors).
+    pytest.importorskip("transformers")
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
     _set_mode("sglang-slash-generate", MODEL_PATH="/fake/m", SLIME_SGLANG_URL="http://x")
@@ -242,6 +246,8 @@ def test_load_tokenizer_loads_for_sglang(monkeypatch):
 
 
 def test_load_tokenizer_loads_for_tinker(monkeypatch):
+    # importorskip BEFORE _set_mode: see test_load_tokenizer_loads_for_sglang.
+    pytest.importorskip("transformers")
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
     _set_mode("tinker-slash-asample", MODEL_PATH="/fake/t", TINKER_BASE_URL="http://x",

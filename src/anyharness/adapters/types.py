@@ -315,7 +315,7 @@ class UpStreamRequest(Protocol):
 
 
 class _BaseUpStreamRequest:
-    """Shared carrier for the six upstream requests."""
+    """Shared carrier for all upstream requests."""
 
     def __init__(
         self,
@@ -334,40 +334,59 @@ class _BaseUpStreamRequest:
         self.inbound_auth = inbound_auth
 
 
-class MessagesUpStreamRequest(_BaseUpStreamRequest):
+# --- ServerUpStreamRequest: block-level, no TITO, supports encrypted thinking ---
+class ServerUpStreamRequest(_BaseUpStreamRequest):
+    """Base for block-level upstreams (messages/chat/responses).
+
+    No TITO token ids / logprobs (the upstream returns structured content blocks).
+    Supports encrypted thinking blocks (signature + encrypted_content).
+    """
+
+
+class MessagesUpStreamRequest(ServerUpStreamRequest):
     """``UPSTREAM_MODE=messages``: forward a /v1/messages body (verbatim or
     rebuilt from hub messages). Block-level."""
 
     mode = "messages"
 
 
-class ChatUpStreamRequest(_BaseUpStreamRequest):
+class ChatUpStreamRequest(ServerUpStreamRequest):
     """``UPSTREAM_MODE=chat``: native /v1/chat/completions. Message-level."""
 
     mode = "chat"
 
 
-class ResponsesUpStreamRequest(_BaseUpStreamRequest):
+class ResponsesUpStreamRequest(ServerUpStreamRequest):
     """``UPSTREAM_MODE=responses``: native /v1/responses. Block-level."""
 
     mode = "responses"
 
 
-class SglangUpStreamRequest(_BaseUpStreamRequest):
+# --- SamplingUpStreamRequest: token-level, TITO + logprobs, no encrypted thinking ---
+class SamplingUpStreamRequest(_BaseUpStreamRequest):
+    """Base for token-level upstreams (sglang/completions/tinker).
+
+    TITO: prompt is token ids (server uses verbatim), output_ids + logprobs
+    come from the server's own sampling. No encrypted thinking blocks (the raw
+    text doesn't carry cryptographic provenance).
+    """
+
+
+class SglangUpStreamRequest(SamplingUpStreamRequest):
     """``UPSTREAM_MODE=sglang-slash-generate``: native /generate with
     return_logprob. Token-level."""
 
     mode = "sglang-slash-generate"
 
 
-class TinkerUpStreamRequest(_BaseUpStreamRequest):
+class TinkerUpStreamRequest(SamplingUpStreamRequest):
     """``UPSTREAM_MODE=tinker-slash-asample``: native asample + retrieve_future.
     Token-in token-out."""
 
     mode = "tinker-slash-asample"
 
 
-class CompletionsUpStreamRequest(_BaseUpStreamRequest):
+class CompletionsUpStreamRequest(SamplingUpStreamRequest):
     """``UPSTREAM_MODE=vllm-slash-completions``: /v1/completions with a
     token-id prompt. Token-in token-out."""
 
@@ -399,7 +418,7 @@ class UpStreamResponse(Protocol):
 
 
 class _BaseUpStreamResponse:
-    """Shared carrier for the six upstream responses."""
+    """Shared carrier for all upstream responses."""
 
     def __init__(
         self,
@@ -417,38 +436,57 @@ class _BaseUpStreamResponse:
         self.finish_reason = finish_reason
 
 
-class MessagesUpStreamResponse(_BaseUpStreamResponse):
+# --- ServerUpStreamResponse: block-level, no TITO, supports encrypted thinking ---
+class ServerUpStreamResponse(_BaseUpStreamResponse):
+    """Base for block-level upstream responses (messages/chat/responses).
+
+    ``content_blocks`` populated (text/thinking/tool_use with signature +
+    encrypted_content). ``output_ids`` empty (no TITO). Supports encrypted
+    thinking blocks.
+    """
+
+
+class MessagesUpStreamResponse(ServerUpStreamResponse):
     """messages upstream output: structured content blocks (text/thinking/
     tool_use), no token ids."""
 
     mode = "messages"
 
 
-class ChatUpStreamResponse(_BaseUpStreamResponse):
+class ChatUpStreamResponse(ServerUpStreamResponse):
     """chat upstream output: re-shaped content blocks, no token ids."""
 
     mode = "chat"
 
 
-class ResponsesUpStreamResponse(_BaseUpStreamResponse):
+class ResponsesUpStreamResponse(ServerUpStreamResponse):
     """responses upstream output: content blocks; no token ids on this API."""
 
     mode = "responses"
 
 
-class SglangUpStreamResponse(_BaseUpStreamResponse):
+# --- SamplingUpStreamResponse: token-level, TITO + logprobs, no encrypted thinking ---
+class SamplingUpStreamResponse(_BaseUpStreamResponse):
+    """Base for token-level upstream responses (sglang/completions/tinker).
+
+    ``output_ids`` + ``output_log_probs`` populated (real TITO from server).
+    ``content_blocks`` None (no structured blocks, no encrypted thinking).
+    """
+
+
+class SglangUpStreamResponse(SamplingUpStreamResponse):
     """sglang upstream output: real output_ids + logprobs (+ per-turn top-k)."""
 
     mode = "sglang-slash-generate"
 
 
-class TinkerUpStreamResponse(_BaseUpStreamResponse):
+class TinkerUpStreamResponse(SamplingUpStreamResponse):
     """tinker upstream output: real output_ids + logprobs."""
 
     mode = "tinker-slash-asample"
 
 
-class CompletionsUpStreamResponse(_BaseUpStreamResponse):
+class CompletionsUpStreamResponse(SamplingUpStreamResponse):
     """completions upstream output: paired token_ids + logprobs."""
 
     mode = "vllm-slash-completions"

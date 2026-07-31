@@ -31,6 +31,13 @@ from anyharness.adapters.downstream import (
     MessagesDownstream,
     ChatDownstream,
     ResponsesDownstream,
+    ToolDef,
+    ToolCall,
+    ToolArg,
+    ToolCallParam,
+    ToolResult,
+    tool_def_from_dict,
+    tool_call_from_dict,
 )
 from anyharness.adapters.messages import (
     _build_reply_parts,

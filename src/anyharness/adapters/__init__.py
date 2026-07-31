@@ -8,7 +8,7 @@ re-exports the adapter + the commonly-used protocol functions so callers can
 ``from anyharness.adapters import MetaAdapter, _translate_messages`` without
 reaching into the protocol submodules. The upstream call inside
 BaseAdapter._run_turn is pluggable via UPSTREAM_MODE
-(sglang | messages | chat | responses | tinker | completions).
+(sglang | messages | chat | responses | mint | completions).
 """
 
 from anyharness.adapters._common import (

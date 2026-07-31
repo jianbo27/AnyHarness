@@ -66,7 +66,7 @@ class SamplingParams:
     """Sampling parameters parsed once from the request body + session defaults.
 
     A neutral representation each upstream reads to build its wire-specific
-    sampling payload (sglang adds detokenize knobs; completions/tinker drop
+    sampling payload (sglang adds detokenize knobs; completions/mint drop
     them; chat/responses forward temperature/top_p/stop — a fix, previously
     dropped). Replaces the sglang-shaped ``_sampling_params`` dict.
     """
@@ -146,8 +146,8 @@ class SamplingParams:
                 sp[k] = v
         return sp
 
-    def to_tinker(self) -> dict[str, Any]:
-        """Tinker asample: max_tokens + the fields Tinker accepts."""
+    def to_mint(self) -> dict[str, Any]:
+        """Mint asample: max_tokens + the fields Mint accepts."""
         sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
         for k in ("temperature", "top_p", "top_k", "stop", "seed"):
             v = getattr(self, k)
@@ -175,7 +175,7 @@ class SamplingResult:
     meaningful; the consumer branches on ``content_blocks``, not on a mode string.
 
     Block-level backends (messages/chat/responses) set ``content_blocks`` and leave
-    ``turn.output_ids`` empty; token-level backends (sglang/tinker) leave
+    ``turn.output_ids`` empty; token-level backends (sglang/mint) leave
     ``content_blocks`` None and populate ``turn.output_ids``/``output_log_probs``.
     ``top_logprobs`` carries the per-turn top-k (sglang only) that used to live on
     the ``_last_top_logprobs`` side-effect channel.
@@ -193,7 +193,7 @@ class SamplingResult:
 class SamplingUpstream:
     """Token-level upstream: samples raw token ids + logprobs.
 
-    Implementations (sglang/completions/tinker) return ``SamplingResult`` with
+    Implementations (sglang/completions/mint) return ``SamplingResult`` with
     ``turn.output_ids`` populated (real TITO token ids) and ``content_blocks=None``.
     The pipeline decodes the ids → ``parse_model_output`` → ``_build_reply``.
     No thinking signature (the raw text doesn't carry cryptographic provenance —
@@ -248,7 +248,7 @@ def _sglang_topk_to_typed(
     sglang returns ``list[list[(logprob, token_id)]]`` — per position, up to k
     alternatives (fewer when the position had fewer candidates). We split into
     paired dense arrays and pad short positions with ``(0, MASK_LOGPROB)`` so the
-    pair is rectangular ``(num_tokens, k)`` — the Tinker SDK TopkPromptLogprobs
+    pair is rectangular ``(num_tokens, k)`` — the Mint SDK TopkPromptLogprobs
     convention. None when the upstream returned no top-k.
     """
     if not raw:
@@ -315,7 +315,7 @@ class ChatUpstream(_DelegatingServerUpstream):
         tools_schema = _nest_tools(tools_schema)
         # Chat is message-level only: the upstream returns text/tool_use blocks,
         # no token ids or logprobs (token-level data comes from sglang /
-        # vllm-slash-completions / tinker). Both tool-free and tool-call-replay
+        # vllm-slash-completions / mint). Both tool-free and tool-call-replay
         # turns go through the single native HTTP path.
         turn = await self._a._call_chat_upstream(
             messages, tools_schema, body, session, session_id,
@@ -363,15 +363,15 @@ class SglangUpstream(_DelegatingSamplingUpstream):
         return SamplingResult(turn=turn, top_logprobs=_sglang_topk_to_typed(top_k, k or 0))
 
 
-class TinkerUpstream(_DelegatingSamplingUpstream):
-    """``UPSTREAM_MODE=tinker``: native ``/api/v1/asample`` + retrieve_future.
+class MintUpstream(_DelegatingSamplingUpstream):
+    """``UPSTREAM_MODE=mint``: native ``/api/v1/asample`` + retrieve_future.
     Token-in token-out (real output_ids + logprobs)."""
 
 
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
         prompt_ids = self._a._render_prompt_for(messages, tools_schema)
-        turn, _ = await call_tinker_sample(
+        turn, _ = await call_mint_sample(
             prompt_ids, session, body, adapter=self._a, session_id=session_id
         )
         return SamplingResult(turn=turn)
@@ -429,7 +429,7 @@ def _completions_topk_to_typed(
     sentinel pair rather than being dropped, keeping the array rectangular.
 
     Returns ``None`` when no top-k was requested (k == 0) or the upstream
-    returned none — matching the Tinker/sglang None-when-not-requested convention.
+    returned none — matching the Mint/sglang None-when-not-requested convention.
     """
     if not raw or not k:
         return None
@@ -794,11 +794,11 @@ class BaseAdapter:
         mode = config.upstream_mode
         if mode not in (
             "sglang-slash-generate", "messages", "chat", "responses",
-            "tinker-slash-asample", "vllm-slash-completions",
+            "mint-slash-asample", "vllm-slash-completions",
         ):
             raise ValueError(
                 f"UPSTREAM_MODE={mode!r} must be 'sglang-slash-generate', 'messages', "
-                "'chat', 'responses', 'tinker-slash-asample', or 'vllm-slash-completions'"
+                "'chat', 'responses', 'mint-slash-asample', or 'vllm-slash-completions'"
             )
         self.upstream_mode = mode
         # The unified sampling backend (Protocol). Built once at construction: this is
@@ -869,8 +869,8 @@ class BaseAdapter:
             return ChatUpstream(self)
         if mode == "responses":
             return ResponsesUpstream(self)
-        if mode == "tinker-slash-asample":
-            return TinkerUpstream(self)
+        if mode == "mint-slash-asample":
+            return MintUpstream(self)
         if mode == "vllm-slash-completions":
             return CompletionsUpstream(self)
         return SglangUpstream(self)  # sglang-slash-generate (default)
@@ -878,7 +878,7 @@ class BaseAdapter:
     def _render_prompt_for(
         self, translated: list[dict], tools_schema: list[dict] | None
     ) -> list[int]:
-        """Render hub-format messages to token ids (sglang/tinker). No-op when no
+        """Render hub-format messages to token ids (sglang/mint). No-op when no
         tokenizer is configured (returns []); server-backed backends don't call this."""
         tok = self.tokenizer
         if tok is None:
@@ -1155,7 +1155,7 @@ class BaseAdapter:
         builds the manager_message (with tool_calls / reasoning_content) and
         renders the Anthropic response back to Claude Code. Message-level only
         (no token ids / logprobs); use ``vllm-slash-completions`` /
-        ``sglang-slash-generate`` / ``tinker-slash-asample`` for token-level data.
+        ``sglang-slash-generate`` / ``mint-slash-asample`` for token-level data.
 
         Env: ``SLIME_CHAT_BASE_URL``, ``SLIME_CHAT_API_KEY``, ``SLIME_CHAT_MODEL``
         (e.g. an OpenAI-compatible gateway). Auth from the inbound request
@@ -1232,7 +1232,7 @@ class BaseAdapter:
             }
 
         # Chat is message-level only: no token ids, no logprobs. Token-level data
-        # comes from sglang-slash-generate / vllm-slash-completions / tinker.
+        # comes from sglang-slash-generate / vllm-slash-completions / mint.
         # map Anthropic stop_reason -> sglang finish_reason shape (tool_use->tool_calls etc.)
         finish = {
             "max_tokens": "length",
@@ -1747,7 +1747,7 @@ class BaseAdapter:
             # structured content blocks, which parse_model_output CANNOT recover
             # from decoded text. Build the manager_message directly from those
             # blocks so tool_calls + reasoning_content survive into the trajectory
-            # (and thus the SFT dump). Token-level backends (sglang/tinker) have no
+            # (and thus the SFT dump). Token-level backends (sglang/mint) have no
             # blocks and fall through to the parsed reply (unchanged). The branch is
             # on the result shape, not on the upstream_mode string.
             if mid_resp.content_blocks:
@@ -1757,7 +1757,7 @@ class BaseAdapter:
             turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
 
             # Truthful usage: message-level backends report the upstream's own token counts
-            # (server-rendered). Token-level backends (sglang/tinker) leave usage None
+            # (server-rendered). Token-level backends (sglang/mint) leave usage None
             # and fall back to the locally-rendered prompt_ids / output_ids length.
             if mid_resp.usage:
                 in_tok = int(mid_resp.usage.get("input_tokens") or len(prompt_ids))
@@ -2072,25 +2072,25 @@ async def call_completions(
     ), top_raw
 
 
-_tinker_mismatch_warned: set[str] = set()
+_mint_mismatch_warned: set[str] = set()
 
 
 def _warn_if_tokenizer_mismatched(adapter: BaseAdapter, session_id: str | None) -> None:
     """Warn once when the local tokenizer looks unrelated to the served model.
 
-    tinker mode renders the chat template locally, so a tokenizer from a different
+    mint mode renders the chat template locally, so a tokenizer from a different
     model family silently produces a prompt the server never expects — the symptom
     is the model echoing the prompt back rather than answering it, which is easy to
     mistake for a bad checkpoint. Only a heuristic (the served name is free-form),
     so this warns rather than raises.
     """
-    served = adapter.config.tinker.base_model or ""
+    served = adapter.config.mint.base_model or ""
     tok = getattr(adapter, "tokenizer", None)
     local = str(getattr(tok, "name_or_path", "") or "")
     if not served or not local:
         return
     key = f"{local}->{served}"
-    if key in _tinker_mismatch_warned:
+    if key in _mint_mismatch_warned:
         return
 
     def _family(name: str) -> str:
@@ -2099,9 +2099,9 @@ def _warn_if_tokenizer_mismatched(adapter: BaseAdapter, session_id: str | None) 
         return "".join(itertools.takewhile(str.isalpha, leaf))
 
     if _family(local) != _family(served):
-        _tinker_mismatch_warned.add(key)
+        _mint_mismatch_warned.add(key)
         adapter.logger.warning(
-            "[%s] sid=%s local tokenizer %r may not match served model %r; tinker "
+            "[%s] sid=%s local tokenizer %r may not match served model %r; mint "
             "mode renders the chat template locally, so a mismatch yields prompts "
             "the server misreads (often echoing the prompt back). Point MODEL_PATH "
             "at the served model's tokenizer.",
@@ -2109,7 +2109,7 @@ def _warn_if_tokenizer_mismatched(adapter: BaseAdapter, session_id: str | None) 
         )
 
 
-async def call_tinker_sample(
+async def call_mint_sample(
     prompt_ids: list[int],
     session: Any,
     body: dict,
@@ -2117,7 +2117,7 @@ async def call_tinker_sample(
     adapter: BaseAdapter,
     session_id: str | None = None,
 ) -> TurnRecord:
-    """POST one turn to a Tinker/Mint ``/api/v1/asample`` and await its future.
+    """POST one turn to a Mint/Mint ``/api/v1/asample`` and await its future.
 
     Natively token-in token-out: ``prompt`` carries raw token ids and the reply's
     ``sequences[0]`` returns ``tokens`` alongside an equal-length ``logprobs``, so
@@ -2129,7 +2129,7 @@ async def call_tinker_sample(
     tests can monkeypatch it, matching :func:`call_sglang_generate`.
     """
     logger = adapter.logger
-    cfg = adapter.config.tinker
+    cfg = adapter.config.mint
     base = (cfg.base_url or "").rstrip("/")
     api_key = cfg.api_key or ""
     sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
@@ -2148,7 +2148,7 @@ async def call_tinker_sample(
     payload: dict[str, Any] = {
         "num_samples": 1,
         "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
-        "sampling_params": sp.to_tinker(),
+        "sampling_params": sp.to_mint(),
     }
     # model_id selects a specific training step; base_model uses the served base.
     if cfg.model_id:
@@ -2158,7 +2158,7 @@ async def call_tinker_sample(
     # Verified against a live Mint gateway: prompt_logprobs also gates the
     # *sampled* logprobs — with it false, sequences[].logprobs comes back empty.
     # Since token-level logprobs are the whole reason to use this mode, default
-    # it on; TINKER_LOGPROBS=0 opts out for message-level-only runs.
+    # it on; MINT_LOGPROBS=0 opts out for message-level-only runs.
     if cfg.logprobs:
         payload.update(prompt_logprobs=True, include_prompt_logprobs=True)
 
@@ -2172,21 +2172,21 @@ async def call_tinker_sample(
             if r.status >= 400:
                 text = await r.text()
                 logger.warning(
-                    "[%s] sid=%s tinker asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
+                    "[%s] sid=%s mint asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
                 )
-                raise RuntimeError(f"tinker asample {r.status}: {text[:400]}")
+                raise RuntimeError(f"mint asample {r.status}: {text[:400]}")
             submit = await r.json(content_type=None)
         request_id = submit.get("request_id")
         if not request_id:
-            raise RuntimeError(f"tinker asample returned no request_id: {str(submit)[:200]}")
+            raise RuntimeError(f"mint asample returned no request_id: {str(submit)[:200]}")
 
-        data = await _tinker_retrieve_future(
+        data = await _mint_retrieve_future(
             sess, base, headers, request_id, adapter=adapter, session_id=session_id
         )
 
     seqs = data.get("sequences") or []
     if not seqs:
-        raise RuntimeError(f"tinker future had no sequences: {str(data)[:200]}")
+        raise RuntimeError(f"mint future had no sequences: {str(data)[:200]}")
     seq = seqs[0]
     output_ids = [int(t) for t in (seq.get("tokens") or [])]
     output_log_probs = [float(x) for x in (seq.get("logprobs") or [])]
@@ -2194,7 +2194,7 @@ async def call_tinker_sample(
     # paper over, since record_turn asserts on it and training would consume it.
     if output_log_probs and len(output_log_probs) != len(output_ids):
         logger.warning(
-            "[%s] sid=%s tinker tokens (%d) != logprobs (%d); dropping logprobs",
+            "[%s] sid=%s mint tokens (%d) != logprobs (%d); dropping logprobs",
             adapter.log_prefix, session_id, len(output_ids), len(output_log_probs),
         )
         output_log_probs = []
@@ -2209,7 +2209,7 @@ async def call_tinker_sample(
     ), None
 
 
-async def _tinker_retrieve_future(
+async def _mint_retrieve_future(
     sess: aiohttp.ClientSession,
     base: str,
     headers: dict,
@@ -2223,7 +2223,7 @@ async def _tinker_retrieve_future(
     The endpoint returns the completed payload directly; a reply without
     ``sequences`` means "not ready yet", so back off and retry until the deadline.
     """
-    poll_timeout = adapter.config.tinker.future_timeout
+    poll_timeout = adapter.config.mint.future_timeout
     delay, waited = 0.5, 0.0
     while True:
         async with sess.post(
@@ -2231,12 +2231,12 @@ async def _tinker_retrieve_future(
         ) as r:
             if r.status >= 400:
                 text = await r.text()
-                raise RuntimeError(f"tinker retrieve_future {r.status}: {text[:400]}")
+                raise RuntimeError(f"mint retrieve_future {r.status}: {text[:400]}")
             data = await r.json(content_type=None)
         if data.get("sequences"):
             return data
         if waited >= poll_timeout:
-            raise RuntimeError(f"tinker future {request_id} not ready after {poll_timeout}s")
+            raise RuntimeError(f"mint future {request_id} not ready after {poll_timeout}s")
         await asyncio.sleep(delay)
         waited += delay
         delay = min(delay * 1.5, 5.0)  # ramp down polling pressure on long generations

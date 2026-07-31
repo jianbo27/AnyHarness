@@ -67,14 +67,14 @@ __all__ = [
     "ChatUpStreamRequest",
     "ResponsesUpStreamRequest",
     "SglangUpStreamRequest",
-    "TinkerUpStreamRequest",
+    "MintUpStreamRequest",
     "CompletionsUpStreamRequest",
     "UpStreamResponse",
     "MessagesUpStreamResponse",
     "ChatUpStreamResponse",
     "ResponsesUpStreamResponse",
     "SglangUpStreamResponse",
-    "TinkerUpStreamResponse",
+    "MintUpStreamResponse",
     "CompletionsUpStreamResponse",
 ]
 
@@ -364,7 +364,7 @@ class ResponsesUpStreamRequest(ServerUpStreamRequest):
 
 # --- SamplingUpStreamRequest: token-level, TITO + logprobs, no encrypted thinking ---
 class SamplingUpStreamRequest(_BaseUpStreamRequest):
-    """Base for token-level upstreams (sglang/completions/tinker).
+    """Base for token-level upstreams (sglang/completions/mint).
 
     TITO: prompt is token ids (server uses verbatim), output_ids + logprobs
     come from the server's own sampling. No encrypted thinking blocks (the raw
@@ -379,11 +379,11 @@ class SglangUpStreamRequest(SamplingUpStreamRequest):
     mode = "sglang-slash-generate"
 
 
-class TinkerUpStreamRequest(SamplingUpStreamRequest):
-    """``UPSTREAM_MODE=tinker-slash-asample``: native asample + retrieve_future.
+class MintUpStreamRequest(SamplingUpStreamRequest):
+    """``UPSTREAM_MODE=mint-slash-asample``: native asample + retrieve_future.
     Token-in token-out."""
 
-    mode = "tinker-slash-asample"
+    mode = "mint-slash-asample"
 
 
 class CompletionsUpStreamRequest(SamplingUpStreamRequest):
@@ -402,7 +402,7 @@ class CompletionsUpStreamRequest(SamplingUpStreamRequest):
 class UpStreamResponse(Protocol):
     """The per-backend output shape. Block-level backends (messages/chat/
     responses) populate ``content_blocks`` and leave ``output_ids`` empty;
-    token-level backends (sglang/tinker/completions) populate
+    token-level backends (sglang/mint/completions) populate
     ``output_ids``/``output_log_probs`` and leave ``content_blocks`` None.
 
     Distinct from :class:`MidStreamResponse`: this is the *backend* output
@@ -467,7 +467,7 @@ class ResponsesUpStreamResponse(ServerUpStreamResponse):
 
 # --- SamplingUpStreamResponse: token-level, TITO + logprobs, no encrypted thinking ---
 class SamplingUpStreamResponse(_BaseUpStreamResponse):
-    """Base for token-level upstream responses (sglang/completions/tinker).
+    """Base for token-level upstream responses (sglang/completions/mint).
 
     ``output_ids`` + ``output_log_probs`` populated (real TITO from server).
     ``content_blocks`` None (no structured blocks, no encrypted thinking).
@@ -480,10 +480,10 @@ class SglangUpStreamResponse(SamplingUpStreamResponse):
     mode = "sglang-slash-generate"
 
 
-class TinkerUpStreamResponse(SamplingUpStreamResponse):
-    """tinker upstream output: real output_ids + logprobs."""
+class MintUpStreamResponse(SamplingUpStreamResponse):
+    """mint upstream output: real output_ids + logprobs."""
 
-    mode = "tinker-slash-asample"
+    mode = "mint-slash-asample"
 
 
 class CompletionsUpStreamResponse(SamplingUpStreamResponse):

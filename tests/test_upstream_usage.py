@@ -5,7 +5,7 @@ own token counts onto SamplingResult.usage; _run_turn reports those as
 prompt_tokens/completion_tokens instead of the locally-rendered len(prompt_ids)
 and the (zero) len(turn.output_ids).
 
-Token-level backends (sglang/tinker) leave usage None and keep the local-count
+Token-level backends (sglang/mint) leave usage None and keep the local-count
 fallback, so they are unchanged.
 """
 
@@ -152,7 +152,7 @@ def test_result_usage_drives_token_counts():
 
 
 def test_token_level_is_sampling_upstream():
-    """sglang/tinker are SamplingUpstream (token-level, no usage surfacing)."""
+    """sglang/mint are SamplingUpstream (token-level, no usage surfacing)."""
     from anyharness.adapters import MetaAdapter
 
     saved = _env("sglang-slash-generate")
@@ -161,8 +161,8 @@ def test_token_level_is_sampling_upstream():
         assert isinstance(a.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)
     finally:
         _restore(saved)
-    saved = _env("tinker-slash-asample", TINKER_BASE_URL="http://127.0.0.1:1",
-                 TINKER_BASE_MODEL="m", MODEL_PATH="m")
+    saved = _env("mint-slash-asample", MINT_BASE_URL="http://127.0.0.1:1",
+                 MINT_BASE_MODEL="m", MODEL_PATH="m")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
         assert isinstance(a.upstream, __import__("anyharness.adapters.common", fromlist=["SamplingUpstream"]).SamplingUpstream)

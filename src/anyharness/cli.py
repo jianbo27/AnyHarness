@@ -29,10 +29,10 @@ Upstream mode is chosen by env ``UPSTREAM_MODE``:
   server's ``/tokenize`` can render, with a local fallback).
   ``SLIME_COMPLETIONS_LOGPROBS=1`` + ``SLIME_COMPLETIONS_TOP_LOGPROBS=N`` capture
   per-token and top-k logprobs.
-* ``tinker``: native token-in token-out against a Tinker/Mint-style
+* ``mint``: native token-in token-out against a Mint/Mint-style
   ``/api/v1/asample``; token ids and matching logprobs both come straight from
-  the server. Needs ``MODEL_PATH`` + ``TINKER_BASE_URL`` and one of
-  ``TINKER_MODEL_ID`` / ``TINKER_BASE_MODEL``.
+  the server. Needs ``MODEL_PATH`` + ``MINT_BASE_URL`` and one of
+  ``MINT_MODEL_ID`` / ``MINT_BASE_MODEL``.
 
 The Claude Code harness runs claude directly on the local host (asyncio
 subprocess); there is no sandbox abstraction. For remote execution, run claude
@@ -76,11 +76,11 @@ class Config:
         self.upstream_mode = os.environ.get("UPSTREAM_MODE", "sglang-slash-generate").strip().lower()
         if self.upstream_mode not in (
             "sglang-slash-generate", "messages", "chat", "responses",
-            "tinker-slash-asample", "vllm-slash-completions",
+            "mint-slash-asample", "vllm-slash-completions",
         ):
             raise ValueError(
                 "UPSTREAM_MODE must be 'sglang-slash-generate', 'messages', 'chat', "
-                "'responses', 'tinker-slash-asample', or 'vllm-slash-completions', "
+                "'responses', 'mint-slash-asample', or 'vllm-slash-completions', "
                 f"got {self.upstream_mode!r}"
             )
 
@@ -135,13 +135,13 @@ class Config:
             logprobs=os.environ.get("SLIME_COMPLETIONS_LOGPROBS") == "1",
             top_logprobs=int(os.environ.get("SLIME_COMPLETIONS_TOP_LOGPROBS", "0") or "0"),
         )
-        self.tinker = SimpleNamespace(
-            base_url=os.environ.get("TINKER_BASE_URL") or None,
-            api_key=os.environ.get("TINKER_API_KEY") or None,
-            model_id=os.environ.get("TINKER_MODEL_ID") or None,
-            base_model=os.environ.get("TINKER_BASE_MODEL") or None,
-            logprobs=os.environ.get("TINKER_LOGPROBS", "1") != "0",
-            future_timeout=float(os.environ.get("TINKER_FUTURE_TIMEOUT", "900") or "900"),
+        self.mint = SimpleNamespace(
+            base_url=os.environ.get("MINT_BASE_URL") or None,
+            api_key=os.environ.get("MINT_API_KEY") or None,
+            model_id=os.environ.get("MINT_MODEL_ID") or None,
+            base_model=os.environ.get("MINT_BASE_MODEL") or None,
+            logprobs=os.environ.get("MINT_LOGPROBS", "1") != "0",
+            future_timeout=float(os.environ.get("MINT_FUTURE_TIMEOUT", "900") or "900"),
         )
         self.sglang = SimpleNamespace(
             top_logprobs=int(os.environ.get("SLIME_TOP_LOGPROBS", "0") or "0"),
@@ -159,17 +159,17 @@ class Config:
         elif self.upstream_mode == "responses":
             if not self.responses.base_url:
                 raise ValueError("SLIME_RESPONSES_BASE_URL is required in responses mode")
-        elif self.upstream_mode == "tinker-slash-asample":
-            # tinker renders the chat template locally and sends token ids, so the
+        elif self.upstream_mode == "mint-slash-asample":
+            # mint renders the chat template locally and sends token ids, so the
             # tokenizer is as load-bearing here as in sglang mode.
             if not self.model_path:
-                raise ValueError("MODEL_PATH is required in tinker-slash-asample mode (HF tokenizer path)")
-            if not self.tinker.base_url:
-                raise ValueError("TINKER_BASE_URL is required in tinker mode")
-            if not (self.tinker.model_id or self.tinker.base_model):
+                raise ValueError("MODEL_PATH is required in mint-slash-asample mode (HF tokenizer path)")
+            if not self.mint.base_url:
+                raise ValueError("MINT_BASE_URL is required in mint mode")
+            if not (self.mint.model_id or self.mint.base_model):
                 raise ValueError(
-                    "tinker mode needs TINKER_MODEL_ID (a specific training step) or "
-                    "TINKER_BASE_MODEL (the served base model)"
+                    "mint mode needs MINT_MODEL_ID (a specific training step) or "
+                    "MINT_BASE_MODEL (the served base model)"
                 )
         elif self.upstream_mode == "vllm-slash-completions":
             if not self.completions.base_url:
@@ -181,7 +181,7 @@ class Config:
         if self.upstream_mode == "responses" and self.responses.logprobs:
             raise ValueError(
                 "responses mode cannot capture logprobs token-in-token-out: the "
-                "Responses API exposes no token ids. Use UPSTREAM_MODE=tinker-slash-asample "
+                "Responses API exposes no token ids. Use UPSTREAM_MODE=mint-slash-asample "
                 "or sglang-slash-generate for token-level data, or unset SLIME_RESPONSES_LOGPROBS"
             )
         if not self.prompt:
@@ -275,14 +275,14 @@ class AdapterServer:
 def load_tokenizer(cfg: Config):
     """Load the HF tokenizer when one is needed (or usable).
 
-    Required in sglang-slash-generate and tinker-slash-asample modes, which render
+    Required in sglang-slash-generate and mint-slash-asample modes, which render
     the chat template locally and speak token ids on the wire. Optional in
     chat/responses/vllm-slash-completions mode (those get token ids from the
     upstream / server tokenize, not from us). In vllm-slash-completions mode a
     tokenizer also enables the top-k token-string→id mapping (best-effort).
     messages mode never needs one.
     """
-    if cfg.upstream_mode in ("sglang-slash-generate", "tinker-slash-asample"):
+    if cfg.upstream_mode in ("sglang-slash-generate", "mint-slash-asample"):
         from transformers import AutoTokenizer
 
         return AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)

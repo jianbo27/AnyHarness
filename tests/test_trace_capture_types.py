@@ -2,7 +2,7 @@
 
 SampledSequence enforces the token↔logprob length invariant at construction;
 TopkLogprobs is the sentinel-padded dense pair; to_stop_reason narrows wire
-finish reasons to the Tinker SDK Literal["length","stop"].
+finish reasons to the Mint SDK Literal["length","stop"].
 """
 
 from __future__ import annotations

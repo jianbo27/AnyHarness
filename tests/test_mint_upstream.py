@@ -1,4 +1,4 @@
-"""Tinker/Mint ``asample`` upstream: native token-in token-out.
+"""Mint/Mint ``asample`` upstream: native token-in token-out.
 
 Shapes here mirror a live probe of a Mint gateway (``areal-mint``, Qwen3.6-35B-A3B):
 
@@ -34,8 +34,8 @@ LIVE_TOKENS = [198, 71093, 12305, 198, 2, 257, 653, 257, 653, 257, 653, 257, 653
 LIVE_LOGPROBS = [-1.9855, -3.0521, -1.1766, -0.0031, -2.1309, -3.0902, -2.7960, -2.5778,
                  -1.3289, -1.0616, -1.0152, -0.6392, -0.9024, -0.4210, -0.6943, -0.3957]
 
-TINKER_ENV = ("UPSTREAM_MODE", "TINKER_BASE_URL", "TINKER_API_KEY", "TINKER_BASE_MODEL",
-              "TINKER_MODEL_ID", "TINKER_PROMPT_LOGPROBS", "MODEL_PATH", "PROMPT")
+MINT_ENV = ("UPSTREAM_MODE", "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL",
+              "MINT_MODEL_ID", "MINT_PROMPT_LOGPROBS", "MODEL_PATH", "PROMPT")
 
 
 class _Session:
@@ -46,9 +46,9 @@ class _Session:
 
 
 def _install_env(**extra) -> dict:
-    saved = {k: os.environ.get(k) for k in TINKER_ENV}
-    os.environ.update(UPSTREAM_MODE="tinker-slash-asample", TINKER_BASE_URL="http://mint.invalid:28000",
-                      TINKER_API_KEY="test-key", TINKER_BASE_MODEL="Qwen/Qwen3.6-35B-A3B", **extra)
+    saved = {k: os.environ.get(k) for k in MINT_ENV}
+    os.environ.update(UPSTREAM_MODE="mint-slash-asample", MINT_BASE_URL="http://mint.invalid:28000",
+                      MINT_API_KEY="test-key", MINT_BASE_MODEL="Qwen/Qwen3.6-35B-A3B", **extra)
     return saved
 
 
@@ -103,22 +103,22 @@ class _FakeSession:
         raise AssertionError(f"unexpected POST {url}")
 
 
-def _run_tinker(monkeypatch, script, *, body=None, session=None, prompt_ids=(1, 2, 3, 4)):
+def _run_mint(monkeypatch, script, *, body=None, session=None, prompt_ids=(1, 2, 3, 4)):
     fake = _FakeSession(script)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     adapter = MetaAdapter(tokenizer=None, sglang_url=None)
-    turn, top_k = asyncio.run(C.call_tinker_sample(
+    turn, top_k = asyncio.run(C.call_mint_sample(
         list(prompt_ids), session or _Session(), body or {"max_tokens": 16},
         adapter=adapter, session_id="tk-sid",
     ))
     return turn, top_k, fake
 
 
-def test_tinker_sends_token_ids_and_returns_paired_logprobs(monkeypatch):
+def test_mint_sends_token_ids_and_returns_paired_logprobs(monkeypatch):
     """Prompt goes out as ids; tokens+logprobs come back paired 1:1."""
     saved = _install_env()
     try:
-        turn, top_k, fake = _run_tinker(monkeypatch, {
+        turn, top_k, fake = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-1"}),
             "/api/v1/retrieve_future": (200, {
                 "sequences": [{"tokens": LIVE_TOKENS, "logprobs": LIVE_LOGPROBS,
@@ -147,13 +147,13 @@ def test_tinker_sends_token_ids_and_returns_paired_logprobs(monkeypatch):
     assert top_k is None
 
 
-def test_tinker_survives_record_turn(monkeypatch):
+def test_mint_survives_record_turn(monkeypatch):
     """The pairing must satisfy TrajectoryManager.record_turn's length assert."""
     from anyharness.trajectory import TrajectoryManager
 
     saved = _install_env()
     try:
-        turn, _, _ = _run_tinker(monkeypatch, {
+        turn, _, _ = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-2"}),
             "/api/v1/retrieve_future": (200, {"sequences": [
                 {"tokens": LIVE_TOKENS, "logprobs": LIVE_LOGPROBS, "stop_reason": "stop"}
@@ -172,11 +172,11 @@ def test_tinker_survives_record_turn(monkeypatch):
     )
 
 
-def test_tinker_model_id_takes_precedence(monkeypatch):
-    """TINKER_MODEL_ID selects a training step instead of the base model."""
-    saved = _install_env(TINKER_MODEL_ID="sess-21e8b59b_0", TINKER_PROMPT_LOGPROBS="1")
+def test_mint_model_id_takes_precedence(monkeypatch):
+    """MINT_MODEL_ID selects a training step instead of the base model."""
+    saved = _install_env(MINT_MODEL_ID="sess-21e8b59b_0", MINT_PROMPT_LOGPROBS="1")
     try:
-        _, _, fake = _run_tinker(monkeypatch, {
+        _, _, fake = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-3"}),
             "/api/v1/retrieve_future": (200, {"sequences": [
                 {"tokens": [1, 2], "logprobs": [-0.1, -0.2], "stop_reason": "stop"}
@@ -192,13 +192,13 @@ def test_tinker_model_id_takes_precedence(monkeypatch):
     assert body["include_prompt_logprobs"] is True
 
 
-def test_tinker_requests_logprobs_by_default(monkeypatch):
+def test_mint_requests_logprobs_by_default(monkeypatch):
     """Verified live: prompt_logprobs also gates the sampled logprobs, so it must
     default on or token-level data comes back silently empty."""
     saved = _install_env()
-    os.environ.pop("TINKER_LOGPROBS", None)
+    os.environ.pop("MINT_LOGPROBS", None)
     try:
-        _, _, fake = _run_tinker(monkeypatch, {
+        _, _, fake = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-lp"}),
             "/api/v1/retrieve_future": (200, {"sequences": [
                 {"tokens": [1, 2], "logprobs": [-0.1, -0.2], "stop_reason": "stop"}
@@ -212,11 +212,11 @@ def test_tinker_requests_logprobs_by_default(monkeypatch):
     assert body["include_prompt_logprobs"] is True
 
 
-def test_tinker_logprobs_can_be_disabled(monkeypatch):
-    """TINKER_LOGPROBS=0 opts out for message-level-only runs."""
-    saved = _install_env(TINKER_LOGPROBS="0")
+def test_mint_logprobs_can_be_disabled(monkeypatch):
+    """MINT_LOGPROBS=0 opts out for message-level-only runs."""
+    saved = _install_env(MINT_LOGPROBS="0")
     try:
-        _, _, fake = _run_tinker(monkeypatch, {
+        _, _, fake = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-nolp"}),
             "/api/v1/retrieve_future": (200, {"sequences": [
                 {"tokens": [1, 2], "logprobs": [], "stop_reason": "stop"}
@@ -228,12 +228,12 @@ def test_tinker_logprobs_can_be_disabled(monkeypatch):
     assert "prompt_logprobs" not in fake.calls[0][1]
 
 
-def test_tinker_warns_on_tokenizer_family_mismatch(monkeypatch, caplog):
+def test_mint_warns_on_tokenizer_family_mismatch(monkeypatch, caplog):
     """A tokenizer from another model family silently corrupts the rendered prompt."""
     class _Tok:
         name_or_path = "meta-llama/Llama-3-8B"
 
-    C._tinker_mismatch_warned.clear()
+    C._mint_mismatch_warned.clear()
     saved = _install_env()
     fake = _FakeSession({
         "/api/v1/asample": (200, {"request_id": "rid-mm"}),
@@ -245,21 +245,21 @@ def test_tinker_warns_on_tokenizer_family_mismatch(monkeypatch, caplog):
     try:
         adapter = MetaAdapter(tokenizer=_Tok(), sglang_url=None)
         with caplog.at_level("WARNING"):
-            asyncio.run(C.call_tinker_sample(
+            asyncio.run(C.call_mint_sample(
                 [1, 2], _Session(), {"max_tokens": 8}, adapter=adapter, session_id="mm"))
     finally:
         _restore_env(saved)
-        C._tinker_mismatch_warned.clear()
+        C._mint_mismatch_warned.clear()
 
     assert "may not match served model" in caplog.text
 
 
-def test_tinker_no_warning_on_matching_family(monkeypatch, caplog):
+def test_mint_no_warning_on_matching_family(monkeypatch, caplog):
     """The same family must not trip the heuristic."""
     class _Tok:
         name_or_path = "/models/Qwen3.6-35B-A3B"
 
-    C._tinker_mismatch_warned.clear()
+    C._mint_mismatch_warned.clear()
     saved = _install_env()
     fake = _FakeSession({
         "/api/v1/asample": (200, {"request_id": "rid-ok"}),
@@ -271,16 +271,16 @@ def test_tinker_no_warning_on_matching_family(monkeypatch, caplog):
     try:
         adapter = MetaAdapter(tokenizer=_Tok(), sglang_url=None)
         with caplog.at_level("WARNING"):
-            asyncio.run(C.call_tinker_sample(
+            asyncio.run(C.call_mint_sample(
                 [1, 2], _Session(), {"max_tokens": 8}, adapter=adapter, session_id="ok"))
     finally:
         _restore_env(saved)
-        C._tinker_mismatch_warned.clear()
+        C._mint_mismatch_warned.clear()
 
     assert "may not match served model" not in caplog.text
 
 
-def test_tinker_polls_until_ready(monkeypatch):
+def test_mint_polls_until_ready(monkeypatch):
     """A future without `sequences` means not-ready; keep polling."""
     async def _no_sleep(_seconds):
         return None
@@ -294,7 +294,7 @@ def test_tinker_polls_until_ready(monkeypatch):
         return {"sequences": [{"tokens": [5, 6], "logprobs": [-0.5, -0.6], "stop_reason": "stop"}]}
 
     try:
-        turn, _, fake = _run_tinker(monkeypatch, {
+        turn, _, fake = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-4"}),
             "/api/v1/retrieve_future": (200, _future),
         })
@@ -306,11 +306,11 @@ def test_tinker_polls_until_ready(monkeypatch):
     assert turn.output_ids == [5, 6]
 
 
-def test_tinker_drops_logprobs_on_count_mismatch(monkeypatch):
+def test_mint_drops_logprobs_on_count_mismatch(monkeypatch):
     """If the server ever returns unequal lengths, drop rather than emit bad pairs."""
     saved = _install_env()
     try:
-        turn, _, _ = _run_tinker(monkeypatch, {
+        turn, _, _ = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-5"}),
             "/api/v1/retrieve_future": (200, {"sequences": [
                 {"tokens": [1, 2, 3], "logprobs": [-0.1, -0.2], "stop_reason": "stop"}
@@ -323,19 +323,19 @@ def test_tinker_drops_logprobs_on_count_mismatch(monkeypatch):
     assert turn.output_log_probs == [], "misaligned logprobs must not ship"
 
 
-def test_tinker_upstream_error_raises(monkeypatch):
+def test_mint_upstream_error_raises(monkeypatch):
     """A 4xx/5xx from asample surfaces instead of yielding an empty turn."""
     saved = _install_env()
     try:
-        with pytest.raises(RuntimeError, match="tinker asample 503"):
-            _run_tinker(monkeypatch, {
+        with pytest.raises(RuntimeError, match="mint asample 503"):
+            _run_mint(monkeypatch, {
                 "/api/v1/asample": (503, {"detail": "No inference backend for model"}),
             })
     finally:
         _restore_env(saved)
 
 
-def test_tinker_context_cap_short_circuits(monkeypatch):
+def test_mint_context_cap_short_circuits(monkeypatch):
     """A prompt past max_context_tokens returns length without calling upstream."""
     class _Capped(_Session):
         max_context_tokens = 4
@@ -345,7 +345,7 @@ def test_tinker_context_cap_short_circuits(monkeypatch):
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
-        turn, top_k = asyncio.run(C.call_tinker_sample(
+        turn, top_k = asyncio.run(C.call_mint_sample(
             [1, 2, 3, 4, 5], _Capped(), {"max_tokens": 16}, adapter=adapter, session_id="tk-sid",
         ))
     finally:
@@ -356,11 +356,11 @@ def test_tinker_context_cap_short_circuits(monkeypatch):
     assert fake.calls == [], "must not hit the network when the prompt already overflows"
 
 
-def test_tinker_sampling_params_translated(monkeypatch):
-    """Tinker takes max_tokens, not sglang's max_new_tokens + detokenize knobs."""
+def test_mint_sampling_params_translated(monkeypatch):
+    """Mint takes max_tokens, not sglang's max_new_tokens + detokenize knobs."""
     saved = _install_env()
     try:
-        _, _, fake = _run_tinker(monkeypatch, {
+        _, _, fake = _run_mint(monkeypatch, {
             "/api/v1/asample": (200, {"request_id": "rid-6"}),
             "/api/v1/retrieve_future": (200, {"sequences": [
                 {"tokens": [1], "logprobs": [-0.1], "stop_reason": "stop"}
@@ -374,28 +374,28 @@ def test_tinker_sampling_params_translated(monkeypatch):
     assert sp["temperature"] == 0.7
     assert sp["top_p"] == 0.9
     for dead in ("max_new_tokens", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim"):
-        assert dead not in sp, f"{dead} is sglang-only and meaningless to tinker"
+        assert dead not in sp, f"{dead} is sglang-only and meaningless to mint"
 
 
-def test_cli_tinker_mode_requires_model_path_and_url():
-    """tinker renders locally, so MODEL_PATH and TINKER_BASE_URL are both required."""
+def test_cli_mint_mode_requires_model_path_and_url():
+    """mint renders locally, so MODEL_PATH and MINT_BASE_URL are both required."""
     from anyharness.cli import Config
 
-    saved = {k: os.environ.get(k) for k in TINKER_ENV}
-    os.environ.update(UPSTREAM_MODE="tinker-slash-asample", PROMPT="do a thing",
-                      TINKER_BASE_URL="http://mint.invalid:28000",
-                      TINKER_BASE_MODEL="Qwen/Qwen3.6-35B-A3B")
+    saved = {k: os.environ.get(k) for k in MINT_ENV}
+    os.environ.update(UPSTREAM_MODE="mint-slash-asample", PROMPT="do a thing",
+                      MINT_BASE_URL="http://mint.invalid:28000",
+                      MINT_BASE_MODEL="Qwen/Qwen3.6-35B-A3B")
     os.environ.pop("MODEL_PATH", None)
     try:
         with pytest.raises(ValueError, match="MODEL_PATH"):
             Config().validate()
         os.environ["MODEL_PATH"] = "/fake/model"
-        os.environ.pop("TINKER_BASE_URL", None)
-        with pytest.raises(ValueError, match="TINKER_BASE_URL"):
+        os.environ.pop("MINT_BASE_URL", None)
+        with pytest.raises(ValueError, match="MINT_BASE_URL"):
             Config().validate()
-        os.environ["TINKER_BASE_URL"] = "http://mint.invalid:28000"
-        os.environ.pop("TINKER_BASE_MODEL", None)
-        with pytest.raises(ValueError, match="TINKER_MODEL_ID"):
+        os.environ["MINT_BASE_URL"] = "http://mint.invalid:28000"
+        os.environ.pop("MINT_BASE_MODEL", None)
+        with pytest.raises(ValueError, match="MINT_MODEL_ID"):
             Config().validate()
     finally:
         _restore_env(saved)

@@ -19,7 +19,7 @@ from .types import Sample
 
 logger = logging.getLogger(__name__)
 
-# Canonical stop reason on the capture-layer result, matching the Tinker SDK
+# Canonical stop reason on the capture-layer result, matching the Mint SDK
 # StopReason = Literal["length", "stop"]. Each upstream maps its wire vocabulary
 # to one of these at the result boundary (capture-only; wire rendering keeps its
 # own format-specific finish strings).
@@ -40,7 +40,7 @@ def to_stop_reason(wire: str) -> StopReason:
     return "stop"
 
 
-# Tinker SDK convention: sentinel for an absent top-k alternative (a dense
+# Mint SDK convention: sentinel for an absent top-k alternative (a dense
 # array can't hold None in a cell, so positions with fewer-than-k alternatives
 # are padded). token_id 0 + this logprob value mark a padded cell.
 MASK_LOGPROB = -99999.0
@@ -51,7 +51,7 @@ _MASK_TOKEN_ID = 0
 class TopkLogprobs:
     """Per-position top-k alternative logprobs as a dense pair of rectangular
     arrays, shape ``(num_tokens, k)``. Padded with ``(0, MASK_LOGPROB)`` where the
-    upstream returned fewer than k alternatives. Mirrors the Tinker SDK
+    upstream returned fewer than k alternatives. Mirrors the Mint SDK
     ``TopkPromptLogprobs`` (list-based, not numpy, to keep AnyHarness zero-dep)."""
 
     token_ids: list[list[int]]
@@ -65,7 +65,7 @@ class SampledSequence:
     When ``logprobs`` is not None, ``len(logprobs) == len(tokens)`` is an
     invariant enforced at construction — a misaligned backend fails here, at the
     upstream boundary, rather than tripping a downstream assert in record_turn.
-    Mirrors the Tinker SDK ``SampledSequence`` (list-based).
+    Mirrors the Mint SDK ``SampledSequence`` (list-based).
     """
 
     tokens: list[int]

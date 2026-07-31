@@ -75,9 +75,9 @@ def test_to_completions_shape():
     assert "skip_special_tokens" not in c  # no detokenize knobs
 
 
-def test_to_tinker_shape():
+def test_to_mint_shape():
     sp = SamplingParams(max_tokens=8, temperature=0.3)
-    t = sp.to_tinker()
+    t = sp.to_mint()
     assert t["max_tokens"] == 8 and t["temperature"] == 0.3
     for dead in ("max_new_tokens", "skip_special_tokens", "no_stop_trim"):
         assert dead not in t

@@ -25,7 +25,7 @@ src/anyharness/
   parsing.py            # parse_model_output (reasoning + tool-call parsers)
   adapters/             # MetaAdapter: /v1/messages downstream + 5 upstreams
                          #   (sglang /generate, vLLM /v1/completions, vLLM chat,
-                         #    Responses, Tinker asample)
+                         #    Responses, Mint asample)
   harness/
     base.py             # Harness ABC + RunConfig (shared subprocess)
     claude_code.py      # ClaudeCodeHarness (claude CLI)
@@ -99,13 +99,13 @@ export PROMPT="..."
 anyharness
 ```
 
-tinker mode (token-in token-out against a Tinker/Mint gateway):
+mint mode (token-in token-out against a Mint/Mint gateway):
 
 ```bash
-export UPSTREAM_MODE=tinker-slash-asample
-export TINKER_BASE_URL=http://your-mint-gateway:28000
-export TINKER_API_KEY=...                       # sent as Bearer
-export TINKER_BASE_MODEL=Qwen/Qwen3.6-35B-A3B   # or TINKER_MODEL_ID=sess-xxx_0
+export UPSTREAM_MODE=mint-slash-asample
+export MINT_BASE_URL=http://your-mint-gateway:28000
+export MINT_API_KEY=...                       # sent as Bearer
+export MINT_BASE_MODEL=Qwen/Qwen3.6-35B-A3B   # or MINT_MODEL_ID=sess-xxx_0
 export MODEL_PATH=/path/to/matching/tokenizer
 export PROMPT="..."
 anyharness
@@ -139,7 +139,7 @@ emitted. Where each mode stands:
 
 | Mode | Token ids from | Logprobs |
 |------|----------------|----------|
-| `tinker-slash-asample` | ids in, ids out (`/api/v1/asample`) | yes, paired by the server |
+| `mint-slash-asample` | ids in, ids out (`/api/v1/asample`) | yes, paired by the server |
 | `vllm-slash-completions` | vLLM `choice.token_ids` (`/v1/completions`) | yes — ids + logprobs from one response |
 | `sglang-slash-generate` | native `/generate` (`meta_info`) | yes |
 | `chat` | upstream `return_token_ids` (vLLM >= 0.10.2) | only if the upstream supplies ids |
@@ -150,7 +150,7 @@ When ids aren't available the adapter **drops** the logprobs and logs why, rathe
 than reconstruct them. Message-level SFT is better than token-level data that is
 subtly wrong.
 
-In `tinker-slash-asample` and `sglang-slash-generate` mode the chat template is rendered locally, so
+In `mint-slash-asample` and `sglang-slash-generate` mode the chat template is rendered locally, so
 `MODEL_PATH` must point at the *served* model's tokenizer. A mismatched
 tokenizer produces a prompt the server misreads — usually visible as the model
 echoing your prompt back — and the adapter warns when it detects one.
@@ -184,8 +184,8 @@ where we send token ids rather than messages. It is not implemented.
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `UPSTREAM_MODE` | `sglang-slash-generate` | `sglang-slash-generate`, `vllm-slash-completions`, `tinker-slash-asample`, `chat`, `responses`, or `messages` |
-| `MODEL_PATH` | — | HF tokenizer path (required in sglang/tinker; optional elsewhere) |
+| `UPSTREAM_MODE` | `sglang-slash-generate` | `sglang-slash-generate`, `vllm-slash-completions`, `mint-slash-asample`, `chat`, `responses`, or `messages` |
+| `MODEL_PATH` | — | HF tokenizer path (required in sglang/mint; optional elsewhere) |
 | `SLIME_SGLANG_URL` | — | sglang base URL (sglang mode) |
 | `SLIME_COMPLETIONS_BASE_URL` | — | vLLM OpenAI server base URL (completions mode) |
 | `SLIME_COMPLETIONS_MODEL` | — | served model name (completions mode) |
@@ -197,12 +197,12 @@ where we send token ids rather than messages. It is not implemented.
 | `SLIME_CHAT_LOGPROBS` | `0` | `1` captures logprobs (needs vLLM `return_token_ids`) |
 | `SLIME_RESPONSES_BASE_URL` | — | Responses API base URL (responses mode) |
 | `SLIME_MESSAGES_UPSTREAM_URL` | — | upstream `/v1/messages` URL (messages mode) |
-| `TINKER_BASE_URL` | — | Tinker/Mint gateway base URL (tinker mode) |
-| `TINKER_API_KEY` | — | Bearer token for the gateway |
-| `TINKER_BASE_MODEL` | — | served base model, e.g. `Qwen/Qwen3.6-35B-A3B` |
-| `TINKER_MODEL_ID` | — | a specific training step instead of the base model |
-| `TINKER_LOGPROBS` | `1` | `0` disables logprob capture (it also gates prompt logprobs) |
-| `TINKER_FUTURE_TIMEOUT` | `900` | seconds to await `/retrieve_future` |
+| `MINT_BASE_URL` | — | Mint gateway base URL (mint mode) |
+| `MINT_API_KEY` | — | Bearer token for the gateway |
+| `MINT_BASE_MODEL` | — | served base model, e.g. `Qwen/Qwen3.6-35B-A3B` |
+| `MINT_MODEL_ID` | — | a specific training step instead of the base model |
+| `MINT_LOGPROBS` | `1` | `0` disables logprob capture (it also gates prompt logprobs) |
+| `MINT_FUTURE_TIMEOUT` | `900` | seconds to await `/retrieve_future` |
 | `ADAPTER_PORT` | `18080` | port the adapter listens on |
 | `CLAUDE_MODEL` | `slime-actor` | model name advertised to the CLI |
 | `PROMPT` | — | the task prompt (required) |

@@ -1,7 +1,7 @@
 """Tests for cli.py Config.validate + load_tokenizer (no claude binary needed).
 
-Per-mode env requirements + tokenizer-load selection, the way test_tinker_upstream
-already tests the tinker branch.
+Per-mode env requirements + tokenizer-load selection, the way test_mint_upstream
+already tests the mint branch.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ ALL_MODE_ENV = (
     "SLIME_CHAT_BASE_URL", "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS",
     "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_LOGPROBS",
     "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_LOGPROBS", "SLIME_COMPLETIONS_TOP_LOGPROBS",
-    "TINKER_BASE_URL", "TINKER_API_KEY", "TINKER_BASE_MODEL", "TINKER_MODEL_ID",
-    "TINKER_LOGPROBS", "PROMPT",
+    "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL", "MINT_MODEL_ID",
+    "MINT_LOGPROBS", "PROMPT",
 )
 
 
@@ -132,22 +132,22 @@ def test_responses_requires_base_url_and_rejects_logprobs():
         _restore(saved)
 
 
-def test_tinker_requires_model_path_and_url_and_model():
+def test_mint_requires_model_path_and_url_and_model():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("tinker-slash-asample")
-    os.environ.pop("MODEL_PATH", None); os.environ.pop("TINKER_BASE_URL", None)
-    os.environ.pop("TINKER_BASE_MODEL", None); os.environ.pop("TINKER_MODEL_ID", None)
+    _set_mode("mint-slash-asample")
+    os.environ.pop("MODEL_PATH", None); os.environ.pop("MINT_BASE_URL", None)
+    os.environ.pop("MINT_BASE_MODEL", None); os.environ.pop("MINT_MODEL_ID", None)
     try:
         with pytest.raises(ValueError, match="MODEL_PATH"):
             Config().validate()
         os.environ["MODEL_PATH"] = "/m"
-        with pytest.raises(ValueError, match="TINKER_BASE_URL"):
+        with pytest.raises(ValueError, match="MINT_BASE_URL"):
             Config().validate()
-        os.environ["TINKER_BASE_URL"] = "http://x"
-        with pytest.raises(ValueError, match="TINKER_MODEL_ID"):
+        os.environ["MINT_BASE_URL"] = "http://x"
+        with pytest.raises(ValueError, match="MINT_MODEL_ID"):
             Config().validate()
-        os.environ["TINKER_BASE_MODEL"] = "Qwen/X"
+        os.environ["MINT_BASE_MODEL"] = "Qwen/X"
         Config().validate()
     finally:
         _restore(saved)
@@ -245,13 +245,13 @@ def test_load_tokenizer_loads_for_sglang(monkeypatch):
         _restore(saved)
 
 
-def test_load_tokenizer_loads_for_tinker(monkeypatch):
+def test_load_tokenizer_loads_for_mint(monkeypatch):
     # importorskip BEFORE _set_mode: see test_load_tokenizer_loads_for_sglang.
     pytest.importorskip("transformers")
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("tinker-slash-asample", MODEL_PATH="/fake/t", TINKER_BASE_URL="http://x",
-              TINKER_BASE_MODEL="Q/X")
+    _set_mode("mint-slash-asample", MODEL_PATH="/fake/t", MINT_BASE_URL="http://x",
+              MINT_BASE_MODEL="Q/X")
     import transformers
     fake_tok = object()
     class _FakeAuto:

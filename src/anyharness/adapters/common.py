@@ -1070,10 +1070,10 @@ class BaseAdapter:
                         )
                         raise RuntimeError(f"messages upstream {r.status}: {detail[:400]}")
                     if want_stream and r.headers.get("Content-Type", "").startswith("text/event-stream"):
-                        text, finish_reason, usage_out, content_blocks = await _consume_messages_sse(r)
+                        text, finish_reason, usage_in, usage_out, content_blocks = await _consume_messages_sse(r)
                     else:
                         data = await r.json(content_type=None)
-                        text, finish_reason, usage_out, content_blocks = _parse_messages_json(data)
+                        text, finish_reason, usage_in, usage_out, content_blocks = _parse_messages_json(data)
         except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.debug(
                 "[%s] sid=%s messages upstream aborted: %s",
@@ -1103,8 +1103,8 @@ class BaseAdapter:
         # Stash the upstream's own usage for MessagesUpstream.sample to surface onto
         # SamplingResult (input_tokens isn't parsed by _parse_messages_json yet, so
         # only output_tokens is truthful here; input falls back to local render).
-        if usage_out:
-            self._last_usage = {"output_tokens": int(usage_out), "input_tokens": None}
+        if usage_out or usage_in:
+            self._last_usage = {"output_tokens": int(usage_out), "input_tokens": int(usage_in) if usage_in else None}
         return TurnRecord(
             prompt_ids=[],
             output_ids=output_ids,
@@ -2220,13 +2220,16 @@ async def _tinker_retrieve_future(
         delay = min(delay * 1.5, 5.0)  # ramp down polling pressure on long generations
 
 
-def _parse_messages_json(data: dict) -> tuple[str, str, int, list[dict]]:
-    """Pull (text, stop_reason, output_tokens, content_blocks) from a non-stream JSON.
+def _parse_messages_json(data: dict) -> tuple[str, str, int, int, list[dict]]:
+    """Pull (text, stop_reason, input_tokens, output_tokens, content_blocks) from a non-stream JSON.
 
     ``content_blocks`` is the raw Anthropic content list (text/thinking/tool_use)
     so the messages-mode path can build a structured manager_message directly
     from the upstream's canonical blocks — without it, tool_calls would be lost
     (parse_model_output expects model-generation syntax, not Anthropic wire).
+
+    Returns ``input_tokens`` from the upstream's ``usage`` (previously dropped,
+    causing ``in_tok=0`` — R4 lossy fix).
     """
     content = data.get("content") if isinstance(data, dict) else None
     blocks: list[dict] = []
@@ -2237,30 +2240,31 @@ def _parse_messages_json(data: dict) -> tuple[str, str, int, list[dict]]:
     texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
     text = "".join(texts)
     stop_reason = ""
+    in_tok = 0
     if isinstance(data, dict):
         stop_reason = data.get("stop_reason") or ""
         usage = data.get("usage") or {}
+        in_tok = usage.get("input_tokens") if isinstance(usage, dict) else None
         out_tok = usage.get("output_tokens") if isinstance(usage, dict) else None
     else:
         out_tok = None
+    in_tok = int(in_tok) if isinstance(in_tok, (int, float)) and in_tok is not None else 0
     out_tok = int(out_tok) if isinstance(out_tok, (int, float)) and out_tok is not None else 0
-    return text, stop_reason or "", out_tok, blocks
+    return text, stop_reason or "", in_tok, out_tok, blocks
 
 
-async def _consume_messages_sse(response: aiohttp.ClientResponse) -> tuple[str, str, int, list[dict]]:
+async def _consume_messages_sse(response: aiohttp.ClientResponse) -> tuple[str, str, int, int, list[dict]]:
     """Consume an Anthropic Messages SSE stream.
 
-    Returns (text, stop_reason, out_tokens, content_blocks). ``content_blocks``
-    reassembles every content block from its deltas so the messages-mode path
-    can recover tool_use/thinking blocks the model emitted.
+    Returns (text, stop_reason, in_tokens, out_tokens, content_blocks).
+    ``content_blocks`` reassembles every content block from its deltas so the
+    messages-mode path can recover tool_use/thinking blocks the model emitted.
     """
-    # Accumulate per-block-index content. Each block has a type (text/thinking/
-    # tool_use) set at content_block_start; text deltas append to text blocks,
-    # input_json_delta appends to tool_use 'input' (as a JSON fragment string).
     blocks: dict[int, dict] = {}
     block_order: list[int] = []
-    text_parts: list[str] = []  # legacy: concatenated text for the text return
+    text_parts: list[str] = []
     stop_reason = ""
+    in_tokens = 0
     out_tokens = 0
     async for raw in response.content:
         line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -2322,10 +2326,13 @@ async def _consume_messages_sse(response: aiohttp.ClientResponse) -> tuple[str, 
         elif etype == "message_start":
             msg = evt.get("message") or {}
             usage = msg.get("usage") or {}
-            if isinstance(usage, dict) and usage.get("output_tokens") is not None:
-                out_tokens = int(usage["output_tokens"])
+            if isinstance(usage, dict):
+                if usage.get("input_tokens") is not None:
+                    in_tokens = int(usage["input_tokens"])
+                if usage.get("output_tokens") is not None:
+                    out_tokens = int(usage["output_tokens"])
     ordered_blocks = [blocks[i] for i in block_order if i in blocks]
-    return "".join(text_parts), stop_reason, out_tokens, ordered_blocks
+    return "".join(text_parts), stop_reason, in_tokens, out_tokens, ordered_blocks
 
 
 async def _health(request: web.Request) -> web.Response:

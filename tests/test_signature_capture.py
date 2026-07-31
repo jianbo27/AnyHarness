@@ -59,14 +59,14 @@ def _thinking_turn_sse() -> str:
 
 
 def test_sse_signature_captured_into_thinking_block():
-    text, stop, out_tok, blocks = asyncio.run(_consume_messages_sse(_FakeStreamResponse(_thinking_turn_sse())))
+    text, stop, in_tok, out_tok, blocks = asyncio.run(_consume_messages_sse(_FakeStreamResponse(_thinking_turn_sse())))
     assert blocks[0]["type"] == "thinking"
     assert blocks[0]["thinking"] == "let me think"
     assert blocks[0]["signature"] == THINK_SIG  # the load-bearing assertion
 
 
 def test_signature_reaches_manager_message():
-    _, _, _, blocks = asyncio.run(_consume_messages_sse(_FakeStreamResponse(_thinking_turn_sse())))
+    _, _, _, _, blocks = asyncio.run(_consume_messages_sse(_FakeStreamResponse(_thinking_turn_sse())))
     mgr_msg, stop = _build_reply_parts_from_blocks(blocks, "end_turn")
     assert mgr_msg["thinking_signature"] == THINK_SIG
     assert mgr_msg["reasoning_content"] == "let me think"

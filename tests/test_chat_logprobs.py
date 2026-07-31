@@ -15,6 +15,7 @@ import pytest
 
 from anyharness import Sample, TrajectoryManager
 from anyharness.adapters import MetaAdapter
+from anyharness.adapters.common import Session
 
 CHAT_ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
             "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS", "SLIME_CHAT_TOP_LOGPROBS")
@@ -111,7 +112,7 @@ async def _call_chat_with_fake_upstream(
         adapter = MetaAdapter(tokenizer=tokenizer, sglang_url=None)
         turn = await adapter._call_chat_upstream(
             [{"role": "user", "content": "what is 2+2"}], None,
-            {"max_tokens": 64}, "lp-sid",
+            {"max_tokens": 64}, Session(), "lp-sid",
         )
         return turn, captured
     finally:
@@ -304,7 +305,7 @@ def test_responses_logprobs_always_dropped(monkeypatch):
         adapter = MetaAdapter(tokenizer=_tokenizer_for(pairs), sglang_url=None)
         try:
             turn = asyncio.run(adapter._call_responses_upstream(
-                [{"role": "user", "content": "what is 2+2"}], None, {"max_tokens": 64}, "rp-sid",
+                [{"role": "user", "content": "what is 2+2"}], None, {"max_tokens": 64}, Session(), "rp-sid",
             ))
         except Exception as exc:  # pragma: no cover - shape drift in litellm
             pytest.skip(f"responses upstream not exercisable here: {type(exc).__name__}: {exc}")

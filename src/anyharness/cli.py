@@ -46,11 +46,13 @@ import asyncio
 import logging
 import os
 import secrets
+import shlex
+import sys
 import threading
 from typing import Any
 
 from .dump import dump_samples
-from .harness import ClaudeCodeHarness
+from .harness import ClaudeCodeHarness, CodexHarness, OpencodeHarness, PiHarness
 
 logger = logging.getLogger("anyharness.cli")
 
@@ -83,6 +85,19 @@ class Config:
         self.sglang_url = os.environ.get("SLIME_SGLANG_URL") or None
         self.adapter_port = int(os.environ.get("ADAPTER_PORT", "18080"))
         self.claude_model = os.environ.get("CLAUDE_MODEL", "slime-actor")
+        # which harness drives the agent CLI: "claude" (default) or "pi".
+        self.harness = os.environ.get("HARNESS", "claude").strip().lower()
+        # pi harness: model id + provider api shape (anthropic-messages default).
+        self.pi_model = os.environ.get("PI_MODEL", "qwen3-9b")
+        self.pi_api = os.environ.get("PI_API", "anthropic-messages")
+        # codex harness: model id (codex speaks the Responses API at /v1/responses).
+        self.codex_model = os.environ.get("CODEX_MODEL", "gpt-5.6-sol")
+        # opencode harness: model id (opencode speaks OpenAI chat-completions).
+        self.opencode_model = os.environ.get("OPENCODE_MODEL", "qwen3-9b")
+        # passthrough args forwarded verbatim to the harness CLI (after -- on the
+        # anyharness command line, plus HARNESS_ARGS env). main() merges the --
+        # argv tail in; Config only seeds from env so it's never empty-of-context.
+        self.harness_args = shlex.split(os.environ.get("HARNESS_ARGS", ""))
         self.prompt = os.environ.get("PROMPT", "")
         self.output_dir = os.environ.get("OUTPUT_DIR", "./trajectories")
         self.time_budget_sec = int(os.environ.get("TIME_BUDGET_SEC", "600"))
@@ -306,6 +321,19 @@ def build_adapter(cfg: Config, tokenizer: Any) -> Any:
     )
 
 
+def build_harness(cfg: Config):
+    """Build the agent CLI harness selected by ``HARNESS`` (claude | pi | codex)."""
+    if cfg.harness == "pi":
+        return PiHarness(model=cfg.pi_model, api=cfg.pi_api)
+    if cfg.harness == "codex":
+        return CodexHarness(model=cfg.codex_model)
+    if cfg.harness == "opencode":
+        return OpencodeHarness(model=cfg.opencode_model)
+    if cfg.harness != "claude":
+        raise ValueError(f"HARNESS must be 'claude', 'pi', 'codex', or 'opencode', got {cfg.harness!r}")
+    return ClaudeCodeHarness(model=cfg.claude_model)
+
+
 async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
     """One end-to-end rollout: adapter up -> harness -> finish -> samples.
 
@@ -337,14 +365,18 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
         # overloading the auth credential (which must be the real upstream key).
         os.environ["SLIME_SESSION_ID"] = session_id
 
-        harness = ClaudeCodeHarness(model=cfg.claude_model)
-        exit_code = await harness.run(
+        harness = build_harness(cfg)
+        from anyharness.harness.base import RunConfig
+        rc = RunConfig(
             workdir=os.getcwd(),
             session_id=session_id,
             adapter_url=server.url,
             prompt=cfg.prompt,
             time_budget_sec=cfg.time_budget_sec,
+            model=harness.model,
+            harness_args=cfg.harness_args,
         )
+        exit_code = await harness.run(rc)
         logger.info("harness exit_code=%d", exit_code)
 
         samples = await adapter.finish_session(
@@ -372,7 +404,17 @@ def main() -> None:
         level=os.environ.get("LOGLEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # Collect pass-through args after `--`: `anyharness -- --model sonnet`.
+    # Everything after `--` goes verbatim to the harness CLI; HARNESS_ARGS env
+    # (seeded by Config) is appended after. Neither is parsed by AnyHarness.
+    argv = sys.argv[1:]
+    tail: list[str] = []
+    if "--" in argv:
+        idx = argv.index("--")
+        tail = argv[idx + 1:]
+        argv = argv[:idx]
     cfg = Config()
+    cfg.harness_args = [*tail, *cfg.harness_args]
     cfg.validate()
 
     samples = asyncio.run(run_once(cfg))

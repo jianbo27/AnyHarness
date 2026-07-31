@@ -8,6 +8,7 @@ import os
 import pytest
 
 from anyharness.adapters import MetaAdapter  # noqa: E402
+from anyharness.adapters.common import Session  # noqa: E402
 
 SAVED = ("UPSTREAM_MODE", "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_MODEL",
          "SLIME_RESPONSES_API_KEY")
@@ -42,7 +43,7 @@ def test_responses_flattens_nested_tools(monkeypatch):
                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
         try:
             import asyncio
-            asyncio.run(a._call_responses_upstream(nested, nested, {"max_tokens": 64}, "s"))
+            asyncio.run(a._call_responses_upstream(nested, nested, {"max_tokens": 64}, Session(), "s"))
         except Exception:
             pass  # we only care about what was sent
         tools = captured.get("tools")

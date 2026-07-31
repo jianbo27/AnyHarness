@@ -27,7 +27,11 @@ src/anyharness/
                          #   (sglang /generate, vLLM /v1/completions, vLLM chat,
                          #    Responses, Tinker asample)
   harness/
-    claude_code.py      # ClaudeCodeHarness (subprocess, no sandbox)
+    base.py             # Harness ABC + RunConfig (shared subprocess)
+    claude_code.py      # ClaudeCodeHarness (claude CLI)
+    pi.py               # PiHarness (pi CLI)
+    codex.py            # CodexHarness (codex CLI, /v1/responses)
+    opencode.py         # OpencodeHarness (opencode CLI, /v1/chat/completions)
   cli.py                # main(): adapter-in-thread -> harness -> finish_session -> dump
   dump.py               # dump_samples -> trajectories.jsonl + .md (+ .pt)
   sharegpt_dump.py     # fold a tree into ShareGPT (reasoning + thinking_signature)
@@ -106,6 +110,23 @@ export MODEL_PATH=/path/to/matching/tokenizer
 export PROMPT="..."
 anyharness
 ```
+
+### Pass-through args to the harness CLI
+
+Flags after `--` (and the `HARNESS_ARGS` env var) are forwarded **verbatim** to
+the harness CLI (claude / pi / codex), appended after AnyHarness's own flags +
+prompt. AnyHarness does not parse them — the harness CLI does.
+
+```bash
+# forward --model sonnet to the harness CLI
+anyharness -- --model sonnet
+
+# or via env (shlex-split)
+HARNESS_ARGS="--model sonnet" anyharness
+```
+
+Both channels merge: `--` args first, then `HARNESS_ARGS`. Use `HARNESS=pi` or
+`HARNESS=codex` to select the harness.
 
 ### Token-level data and TITO
 

@@ -4,9 +4,6 @@ The harness runs claude directly via asyncio subprocess (no sandbox
 abstraction): it pre-acks bypass-permissions, launches
 ``claude -p <prompt> --output-format stream-json`` against the local
 MetaAdapter (``ANTHROPIC_BASE_URL``), and waits within the time budget.
-
-The adapter the CLI talks to is served out-of-process by ``cli.py`` (an
-aiohttp app exposing ``/v1/messages``); the harness only needs its URL.
 """
 
 from __future__ import annotations
@@ -18,14 +15,17 @@ import os
 import shlex
 from pathlib import Path
 
+from .base import Harness
+
 logger = logging.getLogger(__name__)
 
 
-class ClaudeCodeHarness:
+class ClaudeCodeHarness(Harness):
     """Launch the Claude Code CLI against the trajectory-capturing adapter.
 
-    Run via :meth:`run`, passing the adapter URL + session id. The harness
-    runs claude directly on the local host (asyncio subprocess).
+    Run via :meth:`run` (inherited), passing the adapter URL + session id. The
+    harness env-injects ``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_MODEL`` /
+    ``SLIME_SESSION_ID`` and carries the upstream credential through.
     """
 
     name = "claude_code"
@@ -49,12 +49,14 @@ class ClaudeCodeHarness:
     def __init__(self, *, model: str | None = None) -> None:
         self.model = model or os.environ.get("CLAUDE_MODEL", "slime-actor")
 
-    async def write_config(self, workdir: str) -> None:
+    async def write_config(self, workdir: str, adapter_url: str, session_id: str) -> None:
         """Pre-ack bypass-permissions so claude starts headless.
 
         Installs the claude CLI if it isn't on PATH (idempotent), then writes
         ``~/.claude.json`` + ``~/.claude/settings.json`` with
         ``hasCompletedOnboarding`` + ``bypassPermissionsModeAccepted``.
+        ``adapter_url``/``session_id`` are unused (claude reads them from env,
+        set in :meth:`build_env`) but kept for the Harness interface.
         """
         # Install the CLI if it isn't on PATH yet (idempotent: skip if present).
         try:
@@ -84,30 +86,14 @@ class ClaudeCodeHarness:
         except Exception:
             logger.warning("write_config failed (continuing); bypass-permissions may prompt")
 
-    async def run(
-        self,
-        *,
-        workdir: str,
-        session_id: str,
-        adapter_url: str,
-        prompt: str,
-        time_budget_sec: int,
-    ) -> int:
-        """Run claude-code to completion and return its exit code.
-
-        Steps: (optional) write_config -> launch ``claude -p <prompt>`` with the
-        adapter as ANTHROPIC_BASE_URL -> wait within ``time_budget_sec``.
-
-        The adapter routes requests to their trajectory tree by session id, but
-        the id is NOT the upstream API key (forwarding it upstream would 401).
-        We pass the session id via SLIME_SESSION_ID (read by the adapter), and let
-        claude-code carry the real upstream credential from ANTHROPIC_AUTH_TOKEN /
-        ANTHROPIC_API_KEY so the adapter can forward it verbatim to the upstream.
-        """
-        await self.write_config(workdir)
-
+    def build_command(self, prompt: str, harness_args: tuple[str, ...] = ()) -> str:
         claude_bin = os.environ.get(self.claude_bin_env, "claude")
         cmd = f"{shlex.quote(claude_bin)} -p {shlex.quote(prompt)} {self.launch_flags}"
+        if harness_args:
+            cmd += " " + " ".join(shlex.quote(a) for a in harness_args)
+        return cmd
+
+    def build_env(self, adapter_url: str, session_id: str) -> dict[str, str]:
         # Carry the real upstream credential through to claude-code (it sends it
         # as the Authorization header, which the adapter forwards to the upstream).
         upstream_token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
@@ -121,27 +107,7 @@ class ClaudeCodeHarness:
             # claude-code sends ANTHROPIC_AUTH_TOKEN as the Authorization: Bearer
             # header; the adapter forwards it verbatim to the messages upstream.
             env["ANTHROPIC_AUTH_TOKEN"] = upstream_token
-
-        full_env = {**os.environ, **env}
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", cmd,
-            cwd=workdir,
-            env=full_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=time_budget_sec)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            logger.warning("claude_code run timed out after %ds", time_budget_sec)
-            return -1
-        text = out.decode(errors="replace") if out else ""
-        exit_code = proc.returncode if proc.returncode is not None else -1
-        if exit_code != 0:
-            logger.warning("claude_code run exited %d; tail:\n%s", exit_code, text[-1500:])
-        return exit_code
+        return env
 
 
 __all__ = ["ClaudeCodeHarness"]

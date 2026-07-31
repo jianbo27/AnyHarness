@@ -54,6 +54,101 @@ class Session:
 
 
 @dataclasses.dataclass
+class SamplingParams:
+    """Sampling parameters parsed once from the request body + session defaults.
+
+    A neutral representation each upstream reads to build its wire-specific
+    sampling payload (sglang adds detokenize knobs; completions/tinker drop
+    them; chat/responses forward temperature/top_p/stop — a fix, previously
+    dropped). Replaces the sglang-shaped ``_sampling_params`` dict.
+    """
+
+    temperature: float | None = None
+    max_tokens: int = 4096
+    top_p: float | None = None
+    top_k: int | None = None
+    stop: list | str | None = None
+    seed: int | None = None
+
+    @classmethod
+    def from_body(
+        cls,
+        body: dict,
+        session: "Session",
+        *,
+        max_token_keys: tuple[str, ...],
+        stop_keys: tuple[str, ...],
+    ) -> "SamplingParams":
+        """Parse from body, merging session.sampling_defaults (verbatim from the
+        old ``_sampling_params``: defaults underwrite, body overrides)."""
+        sp = cls()
+        # session defaults underwrite everything
+        defaults = session.sampling_defaults or {}
+        sp.temperature = defaults.get("temperature")
+        sp.max_tokens = defaults.get("max_new_tokens", sp.max_tokens)
+        sp.top_p = defaults.get("top_p")
+        sp.top_k = defaults.get("top_k")
+        sp.stop = defaults.get("stop")
+        sp.seed = defaults.get("seed")
+        # body overrides
+        for key in max_token_keys:
+            if body.get(key) is not None:
+                sp.max_tokens = min(int(sp.max_tokens), int(body[key]))
+                break
+        if "temperature" in body:
+            sp.temperature = body["temperature"]
+        if "top_p" in body:
+            sp.top_p = body["top_p"]
+        if "top_k" in body:
+            sp.top_k = body["top_k"]
+        for key in stop_keys:
+            if body.get(key):
+                sp.stop = body[key]
+                break
+        return sp
+
+    def to_sglang(self) -> dict[str, Any]:
+        """sglang /generate sampling_params: max_tokens -> max_new_tokens +
+        the detokenize knobs AnyHarness relies on (no_stop_trim keeps stop
+        tokens in the captured sequence)."""
+        sp: dict[str, Any] = {
+            "skip_special_tokens": False,
+            "spaces_between_special_tokens": False,
+            "no_stop_trim": True,
+            "max_new_tokens": int(self.max_tokens),
+        }
+        if self.temperature is not None:
+            sp["temperature"] = self.temperature
+        if self.top_p is not None:
+            sp["top_p"] = self.top_p
+        if self.top_k is not None:
+            sp["top_k"] = self.top_k
+        if self.stop is not None:
+            sp["stop"] = self.stop
+        if self.seed is not None:
+            sp["seed"] = self.seed
+        return sp
+
+    def to_completions(self) -> dict[str, Any]:
+        """vLLM /v1/completions: max_tokens + temperature/top_p/top_k/stop."""
+        sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
+        for k in ("temperature", "top_p", "top_k", "stop", "seed"):
+            v = getattr(self, k)
+            if v is not None:
+                sp[k] = v
+        return sp
+
+    def to_tinker(self) -> dict[str, Any]:
+        """Tinker asample: max_tokens + the fields Tinker accepts."""
+        sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
+        for k in ("temperature", "top_p", "top_k", "stop", "seed"):
+            v = getattr(self, k)
+            if v is not None:
+                sp[k] = v
+        return sp
+
+
+@dataclasses.dataclass
 class Reply:
     """Output of an adapter's _build_reply, consumed by _run_turn.
 
@@ -197,7 +292,7 @@ class ChatUpstream(_DelegatingUpstream):
                 output_log_probs=raw["output_log_probs"],
             )
             return SamplingResult(turn=turn, content_blocks=raw["blocks"], usage=raw["usage"])
-        turn = await self._a._call_chat_upstream(messages, tools_schema, body, session_id)
+        turn = await self._a._call_chat_upstream(messages, tools_schema, body, session, session_id)
         return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
                                usage=self._a._last_usage)
 
@@ -210,7 +305,7 @@ class ResponsesUpstream(_DelegatingUpstream):
 
     async def sample(self, messages, tools_schema, body, session, session_id):
         self._a._last_usage = None
-        turn = await self._a._call_responses_upstream(messages, tools_schema, body, session_id)
+        turn = await self._a._call_responses_upstream(messages, tools_schema, body, session, session_id)
         return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
                                usage=self._a._last_usage)
 
@@ -1224,6 +1319,7 @@ class BaseAdapter:
         translated: list[dict],
         tools_schema: list[dict] | None,
         body: dict,
+        session: "Session",
         session_id: str | None,
     ) -> TurnRecord:
         """Route one turn through litellm.acompletion (OpenAI-compatible upstream).
@@ -1282,8 +1378,20 @@ class BaseAdapter:
         }
         if tools_schema:
             kwargs["tools"] = tools_schema
-        if body.get("max_tokens"):
-            kwargs["max_tokens"] = int(body["max_tokens"])
+        # Forward sampling params (max_tokens/temperature/top_p/top_k/stop) from
+        # the request. Previously only max_tokens was forwarded — temperature/top_p/
+        # stop were silently dropped. (chat uses OpenAI field names; SamplingParams
+        # already speaks them.)
+        sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
+        kwargs["max_tokens"] = int(sp.max_tokens)
+        if sp.temperature is not None:
+            kwargs["temperature"] = sp.temperature
+        if sp.top_p is not None:
+            kwargs["top_p"] = sp.top_p
+        if sp.top_k is not None:
+            kwargs["top_k"] = sp.top_k
+        if sp.stop is not None:
+            kwargs["stop"] = sp.stop
         # forward anthropic-version etc. as extra headers where supported
         extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
         if extra:
@@ -1446,6 +1554,7 @@ class BaseAdapter:
         translated: list[dict],
         tools_schema: list[dict] | None,
         body: dict,
+        session: "Session",
         session_id: str | None,
     ) -> TurnRecord:
         """Route one turn through litellm.aresponses (OpenAI Responses API).
@@ -1505,8 +1614,19 @@ class BaseAdapter:
                 for t in tools_schema
                 if isinstance(t, dict) and t.get("function")
             ]
-        if body.get("max_tokens"):
-            kwargs["max_output_tokens"] = int(body["max_tokens"])
+        # Forward sampling params (max_tokens -> max_output_tokens on the Responses
+        # API; temperature/top_p/top_k/stop). Previously only max_tokens was
+        # forwarded — temperature/top_p/stop were silently dropped.
+        sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
+        kwargs["max_output_tokens"] = int(sp.max_tokens)
+        if sp.temperature is not None:
+            kwargs["temperature"] = sp.temperature
+        if sp.top_p is not None:
+            kwargs["top_p"] = sp.top_p
+        if sp.top_k is not None:
+            kwargs["top_k"] = sp.top_k
+        if sp.stop is not None:
+            kwargs["stop"] = sp.stop
         if include:
             kwargs["include"] = include
         if top_k > 0:
@@ -2016,32 +2136,6 @@ def sid_from_body(body: dict | None) -> str | None:
     return None
 
 
-def _sampling_params(session: Any, body: dict, *, max_token_keys: tuple[str, ...], stop_keys: tuple[str, ...]) -> dict:
-    sp: dict[str, Any] = {
-        "skip_special_tokens": False,
-        "spaces_between_special_tokens": False,
-        "no_stop_trim": True,
-        "max_new_tokens": 4096,
-        **(session.sampling_defaults or {}),
-    }
-
-    for key in max_token_keys:
-        if body.get(key) is not None:
-            sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", body[key])), int(body[key]))
-            break
-
-    for src_k, dst_k in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k")):
-        if src_k in body:
-            sp[dst_k] = body[src_k]
-
-    for key in stop_keys:
-        if body.get(key):
-            sp["stop"] = body[key]
-            break
-
-    return sp
-
-
 
 async def call_sglang_generate(
     prompt_ids: list[int],
@@ -2056,7 +2150,7 @@ async def call_sglang_generate(
     Module-level (not a method) so tests can monkeypatch it.
     """
     logger = adapter.logger
-    sp = _sampling_params(session, body, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
+    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
 
     if session.max_context_tokens > 0:
         remaining_context = session.max_context_tokens - len(prompt_ids)
@@ -2069,7 +2163,7 @@ async def call_sglang_generate(
                 session.max_context_tokens,
             )
             return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
-        sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", remaining_context)), remaining_context)
+        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
 
     sglang_url = adapter.sglang_url
     rid = uuid.uuid4().hex
@@ -2085,7 +2179,7 @@ async def call_sglang_generate(
             json={
                 "rid": rid,
                 "input_ids": prompt_ids,
-                "sampling_params": sp,
+                "sampling_params": sp.to_sglang(),
                 "return_logprob": True,
                 **({"top_logprobs_num": top_logprobs_num} if top_logprobs_num > 0 else {}),
             },
@@ -2160,8 +2254,7 @@ async def call_completions(
         api_key = api_key[7:]
     model = cfg.model or "qwen3-9b"
 
-    sp = _sampling_params(session, body, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
-    max_tokens = int(sp.get("max_new_tokens", 4096))
+    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
 
     # context budget enforcement mirrors sglang: a prompt already over budget does
     # not hit the network.
@@ -2173,7 +2266,8 @@ async def call_completions(
                 adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
             )
             return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
-        max_tokens = min(max_tokens, remaining_context)
+        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+    completions_sp = sp.to_completions()
 
     want_logprobs = cfg.logprobs
     top_k = cfg.top_logprobs
@@ -2184,16 +2278,10 @@ async def call_completions(
     payload: dict[str, Any] = {
         "model": model,
         "prompt": list(prompt_ids),
-        "max_tokens": max_tokens,
+        **completions_sp,
         "stream": False,
         "return_token_ids": True,  # top-level, the only place vLLM reads it
     }
-    # sglang/vLLM completions read temperature/top_p/top_k/stop at the top level.
-    for k in ("temperature", "top_p", "top_k"):
-        if sp.get(k) is not None:
-            payload[k] = sp[k]
-    if sp.get("stop"):
-        payload["stop"] = sp["stop"]
     if want_logprobs:
         payload["logprobs"] = max(1, top_k) if top_k > 0 else 1
 
@@ -2288,21 +2376,6 @@ def _warn_if_tokenizer_mismatched(adapter: BaseAdapter, session_id: str | None) 
         )
 
 
-def _tinker_sampling_params(session: Any, body: dict, *, adapter: BaseAdapter) -> dict:
-    """Translate our sampling dict to Tinker's SamplingParams.
-
-    Tinker accepts only ``max_tokens``/``temperature``/``top_k``/``top_p``/``stop``/
-    ``seed``; the sglang-specific detokenization knobs (``skip_special_tokens`` &c.)
-    are meaningless here because nothing is detokenized on the wire.
-    """
-    sp = _sampling_params(session, body, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
-    out: dict[str, Any] = {"max_tokens": int(sp.get("max_new_tokens", 4096))}
-    for k in ("temperature", "top_p", "top_k", "stop", "seed"):
-        if sp.get(k) is not None:
-            out[k] = sp[k]
-    return out
-
-
 async def call_tinker_sample(
     prompt_ids: list[int],
     session: Any,
@@ -2326,7 +2399,7 @@ async def call_tinker_sample(
     cfg = adapter.config.tinker
     base = (cfg.base_url or "").rstrip("/")
     api_key = cfg.api_key or ""
-    sp = _tinker_sampling_params(session, body, adapter=adapter)
+    sp = SamplingParams.from_body(body, session, max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys)
     _warn_if_tokenizer_mismatched(adapter, session_id)
 
     if session.max_context_tokens > 0:
@@ -2337,12 +2410,12 @@ async def call_tinker_sample(
                 adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
             )
             return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
-        sp["max_tokens"] = min(int(sp.get("max_tokens", remaining_context)), remaining_context)
+        sp.max_tokens = min(int(sp.max_tokens), remaining_context)
 
     payload: dict[str, Any] = {
         "num_samples": 1,
         "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
-        "sampling_params": sp,
+        "sampling_params": sp.to_tinker(),
     }
     # model_id selects a specific training step; base_model uses the served base.
     if cfg.model_id:

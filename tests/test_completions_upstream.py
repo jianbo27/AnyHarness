@@ -36,7 +36,7 @@ ENV = ("UPSTREAM_MODE", "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_API_KEY
 def _env(**kw) -> dict:
     saved = {k: os.environ.get(k) for k in ENV}
     os.environ.update(
-        UPSTREAM_MODE="completions",
+        UPSTREAM_MODE="vllm-slash-completions",
         SLIME_COMPLETIONS_BASE_URL="http://127.0.0.1:1/v1",
         SLIME_COMPLETIONS_MODEL="qwen3-9b",
         SLIME_SESSION_ID="c-sid",
@@ -374,7 +374,7 @@ def test_cli_completions_mode_requires_base_url():
     from anyharness.cli import Config
 
     saved = {k: os.environ.get(k) for k in ENV}
-    os.environ.update(UPSTREAM_MODE="completions", PROMPT="do a thing")
+    os.environ.update(UPSTREAM_MODE="vllm-slash-completions", PROMPT="do a thing")
     os.environ.pop("SLIME_COMPLETIONS_BASE_URL", None)
     try:
         with pytest.raises(ValueError, match="SLIME_COMPLETIONS_BASE_URL"):
@@ -390,7 +390,7 @@ def test_cli_completions_accepts_no_model_path():
     from anyharness.cli import Config
 
     saved = {k: os.environ.get(k) for k in (*ENV, "MODEL_PATH")}
-    os.environ.update(UPSTREAM_MODE="completions", PROMPT="do a thing",
+    os.environ.update(UPSTREAM_MODE="vllm-slash-completions", PROMPT="do a thing",
                       SLIME_COMPLETIONS_BASE_URL="http://localhost:30001/v1")
     os.environ.pop("MODEL_PATH", None)
     try:

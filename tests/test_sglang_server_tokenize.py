@@ -22,7 +22,7 @@ ENV = ("UPSTREAM_MODE", "SLIME_SGLANG_URL", "SLIME_SESSION_ID", "MODEL_PATH", "S
 
 def _env(**kw):
     saved = {k: os.environ.get(k) for k in ENV}
-    os.environ.update(UPSTREAM_MODE="sglang", SLIME_SGLANG_URL="http://127.0.0.1:1",
+    os.environ.update(UPSTREAM_MODE="sglang-slash-generate", SLIME_SGLANG_URL="http://127.0.0.1:1",
                       SLIME_SESSION_ID="srv-tok", **kw)
     return saved
 

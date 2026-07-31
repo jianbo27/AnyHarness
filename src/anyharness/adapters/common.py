@@ -780,13 +780,16 @@ class BaseAdapter:
             from anyharness.cli import Config
             config = Config()
         self.config = config
-        # upstream backend: "sglang" (default) POSTs /generate with return_logprob;
+        # upstream backend: "sglang-slash-generate" (default) POSTs /generate with return_logprob;
         # "messages" forwards the raw /v1/messages body to an arbitrary messages API.
         mode = config.upstream_mode
-        if mode not in ("sglang", "messages", "chat", "responses", "tinker", "completions"):
+        if mode not in (
+            "sglang-slash-generate", "messages", "chat", "responses",
+            "tinker-slash-asample", "vllm-slash-completions",
+        ):
             raise ValueError(
-                f"UPSTREAM_MODE={mode!r} must be 'sglang', 'messages', 'chat', "
-                "'responses', 'tinker', or 'completions'"
+                f"UPSTREAM_MODE={mode!r} must be 'sglang-slash-generate', 'messages', "
+                "'chat', 'responses', 'tinker-slash-asample', or 'vllm-slash-completions'"
             )
         self.upstream_mode = mode
         # The unified sampling backend (Protocol). Built once at construction: this is
@@ -857,11 +860,11 @@ class BaseAdapter:
             return ChatUpstream(self)
         if mode == "responses":
             return ResponsesUpstream(self)
-        if mode == "tinker":
+        if mode == "tinker-slash-asample":
             return TinkerUpstream(self)
-        if mode == "completions":
+        if mode == "vllm-slash-completions":
             return CompletionsUpstream(self)
-        return SglangUpstream(self)  # sglang (default)
+        return SglangUpstream(self)  # sglang-slash-generate (default)
 
     def _render_prompt_for(
         self, translated: list[dict], tools_schema: list[dict] | None

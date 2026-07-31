@@ -324,7 +324,7 @@ def test_cli_rejects_responses_logprobs():
     os.environ.update(UPSTREAM_MODE="responses", SLIME_RESPONSES_BASE_URL="http://127.0.0.1:1/v1",
                       SLIME_RESPONSES_LOGPROBS="1", PROMPT="do a thing")
     try:
-        with pytest.raises(ValueError, match="tinker"):
+        with pytest.raises(ValueError, match="tinker-slash-asample"):
             Config().validate()
     finally:
         _restore_env(saved)

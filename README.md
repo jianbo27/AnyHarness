@@ -67,7 +67,7 @@ harness skips that step). Override with `CLAUDE_BIN=/path/to/claude`.
 sglang mode (capture logprobs from a served model):
 
 ```bash
-export UPSTREAM_MODE=sglang
+export UPSTREAM_MODE=sglang-slash-generate
 export MODEL_PATH=Qwen/Qwen3.5-9B
 export SLIME_SGLANG_URL=http://localhost:30000
 export PROMPT="Fix the failing test in tests/test_foo.py"
@@ -79,7 +79,7 @@ completions mode (vLLM `/v1/completions`, native token-in token-out — the
 cleanest path for vLLM, no chat-shape workarounds):
 
 ```bash
-export UPSTREAM_MODE=completions
+export UPSTREAM_MODE=vllm-slash-completions
 export SLIME_COMPLETIONS_BASE_URL=http://localhost:30001   # vLLM OpenAI server
 export SLIME_COMPLETIONS_MODEL=qwen3-9b
 export SLIME_COMPLETIONS_LOGPROBS=1                        # capture per-token logprobs
@@ -102,7 +102,7 @@ anyharness
 tinker mode (token-in token-out against a Tinker/Mint gateway):
 
 ```bash
-export UPSTREAM_MODE=tinker
+export UPSTREAM_MODE=tinker-slash-asample
 export TINKER_BASE_URL=http://your-mint-gateway:28000
 export TINKER_API_KEY=...                       # sent as Bearer
 export TINKER_BASE_MODEL=Qwen/Qwen3.6-35B-A3B   # or TINKER_MODEL_ID=sess-xxx_0
@@ -139,9 +139,9 @@ emitted. Where each mode stands:
 
 | Mode | Token ids from | Logprobs |
 |------|----------------|----------|
-| `tinker` | ids in, ids out (`/api/v1/asample`) | yes, paired by the server |
-| `completions` | vLLM `choice.token_ids` (`/v1/completions`) | yes — ids + logprobs from one response |
-| `sglang` | native `/generate` (`meta_info`) | yes |
+| `tinker-slash-asample` | ids in, ids out (`/api/v1/asample`) | yes, paired by the server |
+| `vllm-slash-completions` | vLLM `choice.token_ids` (`/v1/completions`) | yes — ids + logprobs from one response |
+| `sglang-slash-generate` | native `/generate` (`meta_info`) | yes |
 | `chat` | upstream `return_token_ids` (vLLM >= 0.10.2) | only if the upstream supplies ids |
 | `responses` | not available | no — the Responses API exposes no ids |
 | `messages` | n/a (message-level SFT) | no |
@@ -150,7 +150,7 @@ When ids aren't available the adapter **drops** the logprobs and logs why, rathe
 than reconstruct them. Message-level SFT is better than token-level data that is
 subtly wrong.
 
-In `tinker` and `sglang` mode the chat template is rendered locally, so
+In `tinker-slash-asample` and `sglang-slash-generate` mode the chat template is rendered locally, so
 `MODEL_PATH` must point at the *served* model's tokenizer. A mismatched
 tokenizer produces a prompt the server misreads — usually visible as the model
 echoing your prompt back — and the adapter warns when it detects one.
@@ -184,7 +184,7 @@ where we send token ids rather than messages. It is not implemented.
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `UPSTREAM_MODE` | `sglang` | `sglang`, `completions`, `tinker`, `chat`, `responses`, or `messages` |
+| `UPSTREAM_MODE` | `sglang-slash-generate` | `sglang-slash-generate`, `vllm-slash-completions`, `tinker-slash-asample`, `chat`, `responses`, or `messages` |
 | `MODEL_PATH` | — | HF tokenizer path (required in sglang/tinker; optional elsewhere) |
 | `SLIME_SGLANG_URL` | — | sglang base URL (sglang mode) |
 | `SLIME_COMPLETIONS_BASE_URL` | — | vLLM OpenAI server base URL (completions mode) |

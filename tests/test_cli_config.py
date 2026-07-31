@@ -59,7 +59,7 @@ def test_invalid_mode_rejected():
 def test_sglang_requires_model_path_and_url():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("sglang")
+    _set_mode("sglang-slash-generate")
     os.environ.pop("MODEL_PATH", None); os.environ.pop("SLIME_SGLANG_URL", None)
     try:
         with pytest.raises(ValueError, match="MODEL_PATH"):
@@ -135,7 +135,7 @@ def test_responses_requires_base_url_and_rejects_logprobs():
 def test_tinker_requires_model_path_and_url_and_model():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("tinker")
+    _set_mode("tinker-slash-asample")
     os.environ.pop("MODEL_PATH", None); os.environ.pop("TINKER_BASE_URL", None)
     os.environ.pop("TINKER_BASE_MODEL", None); os.environ.pop("TINKER_MODEL_ID", None)
     try:
@@ -156,7 +156,7 @@ def test_tinker_requires_model_path_and_url_and_model():
 def test_completions_requires_base_url_and_accepts_no_model():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("completions")
+    _set_mode("vllm-slash-completions")
     os.environ.pop("SLIME_COMPLETIONS_BASE_URL", None); os.environ.pop("MODEL_PATH", None)
     try:
         with pytest.raises(ValueError, match="SLIME_COMPLETIONS_BASE_URL"):
@@ -170,7 +170,7 @@ def test_completions_requires_base_url_and_accepts_no_model():
 def test_prompt_required():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("sglang", MODEL_PATH="/m", SLIME_SGLANG_URL="http://x")
+    _set_mode("sglang-slash-generate", MODEL_PATH="/m", SLIME_SGLANG_URL="http://x")
     os.environ.pop("PROMPT", None)
     try:
         with pytest.raises(ValueError, match="PROMPT"):
@@ -208,7 +208,7 @@ def test_load_tokenizer_optional_for_chat_without_model_path():
 def test_load_tokenizer_optional_for_completions_without_model_path():
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("completions", SLIME_COMPLETIONS_BASE_URL="http://x")
+    _set_mode("vllm-slash-completions", SLIME_COMPLETIONS_BASE_URL="http://x")
     os.environ.pop("MODEL_PATH", None)
     try:
         assert load_tokenizer(Config()) is None
@@ -219,7 +219,7 @@ def test_load_tokenizer_optional_for_completions_without_model_path():
 def test_load_tokenizer_loads_for_sglang(monkeypatch):
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("sglang", MODEL_PATH="/fake/m", SLIME_SGLANG_URL="http://x")
+    _set_mode("sglang-slash-generate", MODEL_PATH="/fake/m", SLIME_SGLANG_URL="http://x")
     loaded = []
     import anyharness.cli as cli
     fake_tok = object()
@@ -244,7 +244,7 @@ def test_load_tokenizer_loads_for_sglang(monkeypatch):
 def test_load_tokenizer_loads_for_tinker(monkeypatch):
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("tinker", MODEL_PATH="/fake/t", TINKER_BASE_URL="http://x",
+    _set_mode("tinker-slash-asample", MODEL_PATH="/fake/t", TINKER_BASE_URL="http://x",
               TINKER_BASE_MODEL="Q/X")
     import transformers
     fake_tok = object()

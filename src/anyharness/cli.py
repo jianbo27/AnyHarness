@@ -74,11 +74,15 @@ class Config:
     def __init__(self) -> None:
         from types import SimpleNamespace
 
-        self.upstream_mode = os.environ.get("UPSTREAM_MODE", "sglang").strip().lower()
-        if self.upstream_mode not in ("sglang", "messages", "chat", "responses", "tinker", "completions"):
+        self.upstream_mode = os.environ.get("UPSTREAM_MODE", "sglang-slash-generate").strip().lower()
+        if self.upstream_mode not in (
+            "sglang-slash-generate", "messages", "chat", "responses",
+            "tinker-slash-asample", "vllm-slash-completions",
+        ):
             raise ValueError(
-                "UPSTREAM_MODE must be 'sglang', 'messages', 'chat', 'responses', "
-                f"'tinker', or 'completions', got {self.upstream_mode!r}"
+                "UPSTREAM_MODE must be 'sglang-slash-generate', 'messages', 'chat', "
+                "'responses', 'tinker-slash-asample', or 'vllm-slash-completions', "
+                f"got {self.upstream_mode!r}"
             )
 
         self.model_path = os.environ.get("MODEL_PATH") or None
@@ -147,9 +151,9 @@ class Config:
         )
 
     def validate(self) -> None:
-        if self.upstream_mode == "sglang":
+        if self.upstream_mode == "sglang-slash-generate":
             if not self.model_path:
-                raise ValueError("MODEL_PATH is required in sglang mode (HF tokenizer path)")
+                raise ValueError("MODEL_PATH is required in sglang-slash-generate mode (HF tokenizer path)")
             if not self.sglang_url:
                 raise ValueError("SLIME_SGLANG_URL is required in sglang mode")
         elif self.upstream_mode == "messages":
@@ -158,11 +162,11 @@ class Config:
         elif self.upstream_mode == "responses":
             if not self.responses.base_url:
                 raise ValueError("SLIME_RESPONSES_BASE_URL is required in responses mode")
-        elif self.upstream_mode == "tinker":
+        elif self.upstream_mode == "tinker-slash-asample":
             # tinker renders the chat template locally and sends token ids, so the
             # tokenizer is as load-bearing here as in sglang mode.
             if not self.model_path:
-                raise ValueError("MODEL_PATH is required in tinker mode (HF tokenizer path)")
+                raise ValueError("MODEL_PATH is required in tinker-slash-asample mode (HF tokenizer path)")
             if not self.tinker.base_url:
                 raise ValueError("TINKER_BASE_URL is required in tinker mode")
             if not (self.tinker.model_id or self.tinker.base_model):
@@ -170,9 +174,9 @@ class Config:
                     "tinker mode needs TINKER_MODEL_ID (a specific training step) or "
                     "TINKER_BASE_MODEL (the served base model)"
                 )
-        elif self.upstream_mode == "completions":
+        elif self.upstream_mode == "vllm-slash-completions":
             if not self.completions.base_url:
-                raise ValueError("SLIME_COMPLETIONS_BASE_URL is required in completions mode")
+                raise ValueError("SLIME_COMPLETIONS_BASE_URL is required in vllm-slash-completions mode")
         else:  # chat
             if not self.chat.base_url:
                 raise ValueError("SLIME_CHAT_BASE_URL is required in chat mode")
@@ -187,8 +191,8 @@ class Config:
         if self.upstream_mode == "responses" and self.responses.logprobs:
             raise ValueError(
                 "responses mode cannot capture logprobs token-in-token-out: the "
-                "Responses API exposes no token ids. Use UPSTREAM_MODE=tinker or "
-                "sglang for token-level data, or unset SLIME_RESPONSES_LOGPROBS"
+                "Responses API exposes no token ids. Use UPSTREAM_MODE=tinker-slash-asample "
+                "or sglang-slash-generate for token-level data, or unset SLIME_RESPONSES_LOGPROBS"
             )
         if not self.prompt:
             raise ValueError("PROMPT env var is required")
@@ -281,17 +285,18 @@ class AdapterServer:
 def load_tokenizer(cfg: Config):
     """Load the HF tokenizer when one is needed (or usable).
 
-    Required in sglang and tinker modes, which render the chat template locally
-    and speak token ids on the wire. Optional in chat/responses/completions mode
-    (those get token ids from the upstream / server tokenize, not from us). In
-    completions mode a tokenizer also enables the top-k token-string→id mapping
-    (best-effort). messages mode never needs one.
+    Required in sglang-slash-generate and tinker-slash-asample modes, which render
+    the chat template locally and speak token ids on the wire. Optional in
+    chat/responses/vllm-slash-completions mode (those get token ids from the
+    upstream / server tokenize, not from us). In vllm-slash-completions mode a
+    tokenizer also enables the top-k token-string→id mapping (best-effort).
+    messages mode never needs one.
     """
-    if cfg.upstream_mode in ("sglang", "tinker"):
+    if cfg.upstream_mode in ("sglang-slash-generate", "tinker-slash-asample"):
         from transformers import AutoTokenizer
 
         return AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)
-    if cfg.upstream_mode in ("chat", "responses", "completions") and cfg.model_path:
+    if cfg.upstream_mode in ("chat", "responses", "vllm-slash-completions") and cfg.model_path:
         from transformers import AutoTokenizer
 
         return AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)

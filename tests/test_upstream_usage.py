@@ -40,7 +40,7 @@ def _env(mode, **kw):
     elif mode == "responses":
         base.update(SLIME_RESPONSES_BASE_URL="http://127.0.0.1:1",
                     SLIME_RESPONSES_API_KEY="t", SLIME_RESPONSES_MODEL="m")
-    elif mode == "sglang":
+    elif mode == "sglang-slash-generate":
         base.update(SLIME_SGLANG_URL="http://127.0.0.1:1")
     base.update(kw)
     os.environ.update(**base)
@@ -133,13 +133,13 @@ def test_token_level_message_level_false():
     """sglang/tinker declare message_level False (token-level, no usage surfacing)."""
     from anyharness.adapters import MetaAdapter
 
-    saved = _env("sglang")
+    saved = _env("sglang-slash-generate")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url="http://127.0.0.1:1")
         assert a.upstream.message_level is False
     finally:
         _restore(saved)
-    saved = _env("tinker", TINKER_BASE_URL="http://127.0.0.1:1",
+    saved = _env("tinker-slash-asample", TINKER_BASE_URL="http://127.0.0.1:1",
                  TINKER_BASE_MODEL="m", MODEL_PATH="m")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)

@@ -24,7 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-os.environ.setdefault("UPSTREAM_MODE", "sglang")
+os.environ.setdefault("UPSTREAM_MODE", "sglang-slash-generate")
 
 from anyharness.adapters import common as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
@@ -47,7 +47,7 @@ class _Session:
 
 def _install_env(**extra) -> dict:
     saved = {k: os.environ.get(k) for k in TINKER_ENV}
-    os.environ.update(UPSTREAM_MODE="tinker", TINKER_BASE_URL="http://mint.invalid:28000",
+    os.environ.update(UPSTREAM_MODE="tinker-slash-asample", TINKER_BASE_URL="http://mint.invalid:28000",
                       TINKER_API_KEY="test-key", TINKER_BASE_MODEL="Qwen/Qwen3.6-35B-A3B", **extra)
     return saved
 
@@ -382,7 +382,7 @@ def test_cli_tinker_mode_requires_model_path_and_url():
     from anyharness.cli import Config
 
     saved = {k: os.environ.get(k) for k in TINKER_ENV}
-    os.environ.update(UPSTREAM_MODE="tinker", PROMPT="do a thing",
+    os.environ.update(UPSTREAM_MODE="tinker-slash-asample", PROMPT="do a thing",
                       TINKER_BASE_URL="http://mint.invalid:28000",
                       TINKER_BASE_MODEL="Qwen/Qwen3.6-35B-A3B")
     os.environ.pop("MODEL_PATH", None)

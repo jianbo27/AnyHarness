@@ -91,7 +91,7 @@ async def _run_pipeline(tmp_path, body1, body2, with_tool=True):
     import secrets as _secrets
     state = {"turn": 0}
 
-    async def _canned(self, body, session_id, translated=None, tools_schema=None):
+    async def _canned(self, body, session_id, translated=None, tools_schema=None, **kw):
         state["turn"] += 1
         if with_tool and state["turn"] == 1:
             blocks = [

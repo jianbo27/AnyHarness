@@ -201,6 +201,9 @@ class SamplingUpstream(Protocol):
         body: dict,
         session: "Session",
         session_id: str | None,
+        *,
+        inbound_auth: dict | None = None,
+        downstream_format: str = "messages",
     ) -> SamplingResult: ...
 
 
@@ -255,10 +258,11 @@ class MessagesUpstream(_DelegatingUpstream):
 
     message_level = True
 
-    async def sample(self, messages, tools_schema, body, session, session_id):
-        self._a._last_usage = None  # reset per turn
+    async def sample(self, messages, tools_schema, body, session, session_id,
+                     *, inbound_auth=None, downstream_format="messages"):
         turn, blocks = await self._a._call_messages_upstream(
-            body, session_id, translated=messages, tools_schema=tools_schema
+            body, session_id, translated=messages, tools_schema=tools_schema,
+            inbound_auth=inbound_auth or {}, downstream_format=downstream_format,
         )
         return SamplingResult(turn=turn, content_blocks=blocks, usage=self._a._last_usage)
 
@@ -269,8 +273,8 @@ class ChatUpstream(_DelegatingUpstream):
 
     message_level = True
 
-    async def sample(self, messages, tools_schema, body, session, session_id):
-        self._a._last_usage = None
+    async def sample(self, messages, tools_schema, body, session, session_id,
+                     *, inbound_auth=None, downstream_format="messages"):
         # The Responses API uses FLAT tool shape ({type:function, name, parameters});
         # the chat upstream (OpenAI/vLLM) needs NESTED ({type:function,
         # function:{name,parameters}}). Normalize once here.
@@ -279,7 +283,10 @@ class ChatUpstream(_DelegatingUpstream):
         # no token ids or logprobs (token-level data comes from sglang /
         # vllm-slash-completions / tinker). Both tool-free and tool-call-replay
         # turns go through the single native HTTP path.
-        turn = await self._a._call_chat_upstream(messages, tools_schema, body, session, session_id)
+        turn = await self._a._call_chat_upstream(
+            messages, tools_schema, body, session, session_id,
+            inbound_auth=inbound_auth or {},
+        )
         return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
                                usage=self._a._last_usage)
 
@@ -290,9 +297,12 @@ class ResponsesUpstream(_DelegatingUpstream):
 
     message_level = True
 
-    async def sample(self, messages, tools_schema, body, session, session_id):
-        self._a._last_usage = None
-        turn = await self._a._call_responses_upstream(messages, tools_schema, body, session, session_id)
+    async def sample(self, messages, tools_schema, body, session, session_id,
+                     *, inbound_auth=None, downstream_format="messages"):
+        turn = await self._a._call_responses_upstream(
+            messages, tools_schema, body, session, session_id,
+            inbound_auth=inbound_auth or {},
+        )
         return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
                                usage=self._a._last_usage)
 
@@ -303,7 +313,8 @@ class SglangUpstream(_DelegatingUpstream):
 
     message_level = False
 
-    async def sample(self, messages, tools_schema, body, session, session_id):
+    async def sample(self, messages, tools_schema, body, session, session_id,
+                     *, inbound_auth=None, downstream_format="messages"):
         # sglang >= 0.5.12 exposes /v1/tokenize with messages, so the server can
         # render the chat template itself and we skip the local tokenizer entirely
         # (TITO-safe: the ids come from the server, not from re-encoding text).
@@ -326,7 +337,8 @@ class TinkerUpstream(_DelegatingUpstream):
 
     message_level = False
 
-    async def sample(self, messages, tools_schema, body, session, session_id):
+    async def sample(self, messages, tools_schema, body, session, session_id,
+                     *, inbound_auth=None, downstream_format="messages"):
         prompt_ids = self._a._render_prompt_for(messages, tools_schema)
         turn, _ = await call_tinker_sample(
             prompt_ids, session, body, adapter=self._a, session_id=session_id
@@ -348,7 +360,8 @@ class CompletionsUpstream(_DelegatingUpstream):
 
     message_level = False
 
-    async def sample(self, messages, tools_schema, body, session, session_id):
+    async def sample(self, messages, tools_schema, body, session, session_id,
+                     *, inbound_auth=None, downstream_format="messages"):
         # Same render path as sglang: the server's /tokenize renders the chat
         # template itself (TITO-safe: ids from the server, not re-encoded text),
         # falling back to local render. The completions endpoint then takes
@@ -359,7 +372,8 @@ class CompletionsUpstream(_DelegatingUpstream):
         if not prompt_ids:
             prompt_ids = self._a._render_prompt_for(messages, tools_schema)
         turn, top_k = await call_completions(
-            prompt_ids, session, body, adapter=self._a, session_id=session_id
+            prompt_ids, session, body, adapter=self._a, session_id=session_id,
+            inbound_auth=inbound_auth or {},
         )
         k = self._a.config.completions.top_logprobs or None
         return SamplingResult(
@@ -903,27 +917,19 @@ class BaseAdapter:
         *,
         translated: list[dict] | None = None,
         tools_schema: list[dict] | None = None,
+        inbound_auth: dict | None = None,
+        downstream_format: str = "messages",
     ) -> SamplingResult:
         """Forward one turn to the configured upstream backend.
 
-        Dispatch is a single call to ``self.upstream.sample``; the implementation
-        (Messages/Chat/Responses/Sglang/Tinker) encapsulates its own rendering and
-        returns a :class:`SamplingResult`. Block-level backends set
-        ``content_blocks``; token-level backends set ``turn.output_ids`` +
-        ``top_logprobs``. The side-effect channels (``_last_content_blocks`` /
-        ``_last_top_logprobs``) are absorbed into the result here for the
-        legacy consumers that still read them.
+        ``inbound_auth`` and ``downstream_format`` are per-turn locals (not
+        instance state) so concurrent requests don't clobber each other across
+        the await.
         """
         result = await self.upstream.sample(
-            translated or [], tools_schema, body, session, session_id
+            translated or [], tools_schema, body, session, session_id,
+            inbound_auth=inbound_auth or {}, downstream_format=downstream_format,
         )
-        # Keep the legacy side-effect channels populated for any caller still
-        # reading them (finish_session reads _last_top_logprobs; tests assert on
-        # _last_content_blocks). _run_turn now reads result.* directly.
-        if result.content_blocks is not None:
-            self._last_content_blocks = result.content_blocks
-        if result.top_logprobs is not None:
-            self._last_top_logprobs = result.top_logprobs
         return result
 
     def _anthropic_body_from_hub(
@@ -966,8 +972,11 @@ class BaseAdapter:
         self,
         body: dict,
         session_id: str | None,
+        *,
         translated: list[dict] | None = None,
         tools_schema: list[dict] | None = None,
+        inbound_auth: dict | None = None,
+        downstream_format: str = "messages",
     ) -> TurnRecord:
         """Forward a /v1/messages body to an arbitrary messages-API upstream.
 
@@ -1000,7 +1009,7 @@ class BaseAdapter:
         # upstream response; downstream we always feed decoded text into
         # parse_model_output, so we collapse any stream to its final assistant text.
         want_stream = bool(body.get("stream"))
-        if getattr(self, "_downstream_format", "messages") == "messages":
+        if downstream_format == "messages":
             fwd_body = dict(body)
         else:
             fwd_body = self._anthropic_body_from_hub(body, translated, tools_schema)
@@ -1088,6 +1097,8 @@ class BaseAdapter:
         body: dict,
         session: "Session",
         session_id: str | None,
+        *,
+        inbound_auth: dict | None = None,
     ) -> TurnRecord:
         """Route one turn to an OpenAI-compatible /v1/chat/completions endpoint.
 
@@ -1115,18 +1126,14 @@ class BaseAdapter:
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
         model = cfg.model or "gpt-4o"
-        api_key = cfg.api_key or self._inbound_auth.get("authorization") or ""
+        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
+        api_key = cfg.api_key or _auth.get("authorization") or ""
         # strip "Bearer " prefix if we forwarded the raw Authorization header
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
         if not base_url:
             raise RuntimeError("UPSTREAM_MODE=chat requires SLIME_CHAT_BASE_URL")
 
-        # Some OpenAI-compatible upstreams (e.g. mintcn) reject `tool_calls`
-        # whose `function.arguments` is a *dict* in a replayed assistant message
-        # (502), while accepting a JSON *string* (the OpenAI live-API shape). The
-        # tree stores dict args (HF shape), so normalize to a JSON string for the
-        # wire unless the caller opts out via SLIME_CHAT_ARGS_AS_DICT=1.
         args_as_dict = cfg.args_as_dict
         wire_messages = translated if args_as_dict else _stringify_tool_call_args(translated)
 
@@ -1151,7 +1158,7 @@ class BaseAdapter:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
+        extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
         timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
@@ -1200,6 +1207,8 @@ class BaseAdapter:
         body: dict,
         session: "Session",
         session_id: str | None,
+        *,
+        inbound_auth: dict | None = None,
     ) -> TurnRecord:
         """Route one turn to an OpenAI-compatible /v1/responses endpoint.
 
@@ -1219,7 +1228,8 @@ class BaseAdapter:
         cfg = self.config.responses
         base_url = cfg.base_url or ""
         model = cfg.model or "gpt-4o"
-        api_key = cfg.api_key or self._inbound_auth.get("authorization") or ""
+        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
+        api_key = cfg.api_key or _auth.get("authorization") or ""
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
         if not base_url:
@@ -1272,7 +1282,7 @@ class BaseAdapter:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
+        extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
         timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
@@ -1631,7 +1641,9 @@ class BaseAdapter:
             # the messages upstream so the upstream can authenticate the request.
             # In messages mode we forward the body verbatim, so the client's own
             # credentials are the right ones to present upstream.
-            self._inbound_auth = {
+            # Captured as a LOCAL (not self.) so concurrent requests don't clobber
+            # each other's auth across the await in _call_upstream.
+            inbound_auth = {
                 k: v
                 for k, v in request.headers.items()
                 if k.lower() in ("authorization", "x-api-key", "x-goog-api-key", "anthropic-version")
@@ -1644,20 +1656,22 @@ class BaseAdapter:
                 kept = [f.strip() for f in beta.split(",")
                         if f.strip() and f.strip() not in _BETA_DENYLIST]
                 if kept:
-                    self._inbound_auth["anthropic-beta"] = ",".join(kept)
+                    inbound_auth["anthropic-beta"] = ",".join(kept)
             # messages-mode forwards the body verbatim, which is only valid when the
             # downstream body is already Anthropic-shaped. Record the inbound wire
             # format so _call_messages_upstream can translate when it is not.
-            # The downstream object's class name maps back to the wire-format token
-            # _call_messages_upstream compares against ("messages" only).
             from anyharness.adapters.messages import MessagesDownstream
             from anyharness.adapters.chat import ChatDownstream
-            self._downstream_format = (
+            downstream_format = (
                 "messages" if isinstance(downstream, MessagesDownstream) else
                 "chat" if isinstance(downstream, ChatDownstream) else
                 "responses"
             )
-            result = await self._call_upstream(prompt_ids, s, body, sid, translated=translated, tools_schema=tools_schema)
+            result = await self._call_upstream(
+                prompt_ids, s, body, sid,
+                translated=translated, tools_schema=tools_schema,
+                inbound_auth=inbound_auth, downstream_format=downstream_format,
+            )
             turn = result.turn
 
             raw_output = (
@@ -1857,6 +1871,7 @@ async def call_completions(
     *,
     adapter: BaseAdapter,
     session_id: str | None = None,
+    inbound_auth: dict | None = None,
 ) -> tuple[TurnRecord, list[dict[str, float]] | None]:
     """POST one turn to a vLLM (or sglang OpenAI-serve) ``/v1/completions`` and pack
     the reply into a TurnRecord. Token-in token-out: the prompt goes out as a raw
@@ -1875,7 +1890,8 @@ async def call_completions(
         raise RuntimeError("UPSTREAM_MODE=completions requires SLIME_COMPLETIONS_BASE_URL")
     if not base_url.endswith("/v1"):
         base_url = base_url + "/v1"
-    api_key = cfg.api_key or adapter._inbound_auth.get("authorization") or ""
+    _auth = inbound_auth if inbound_auth is not None else adapter._inbound_auth
+    api_key = cfg.api_key or _auth.get("authorization") or ""
     if api_key.lower().startswith("bearer "):
         api_key = api_key[7:]
     model = cfg.model or "qwen3-9b"
@@ -1914,7 +1930,7 @@ async def call_completions(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    extra = {k: v for k, v in adapter._inbound_auth.items() if k.lower() not in ("authorization",)}
+    extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
     headers.update(extra)
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
 

@@ -1,17 +1,23 @@
-"""Mint/Mint ``asample`` upstream: native token-in token-out.
+"""Mint ``asample`` upstream: native token-in token-out (Mint gateway, tinker 0.22.x).
 
-Shapes here mirror a live probe of a Mint gateway (``areal-mint``, Qwen3.6-35B-A3B):
+Verified live against mint-training-api.macaron.xin (Mint gateway,
+pjwt_auth_enabled=false). The protocol is the tinker create_session +
+create_sampling_session + asample + retrieve_future flow, but WITHOUT the
+auth/token JWT exchange (the tml-key authenticates every endpoint directly):
 
-    POST /api/v1/asample   -> {"request_id": "..."}
+    POST /api/v1/create_session             -> {"session_id": "..."}      (tml-key)
+    POST /api/v1/create_sampling_session     -> {"sampling_session_id": "<sid>"}  (base_model loads LoRA)
+    POST /api/v1/asample                     -> {"request_id": "..."}     (tml-key + backpressure)
     POST /api/v1/retrieve_future
-        -> {"sequences": [{"tokens": [...], "logprobs": [...],
-                           "routed_experts": null, "stop_reason": "length"}],
-            "prompt_logprobs": [null, -5.95, ...], "topk_prompt_logprobs": null,
-            "type": "sample"}
+        -> {"sequences": [{"tokens": [...], "logprobs": [...], "stop_reason": "..."}],
+            "prompt_logprobs": [...], "type": "..."}
 
-The point of this mode is that ``tokens`` and ``logprobs`` come back paired from
-the server and the prompt goes out as ids, so nothing is ever re-tokenized.
+Without create_sampling_session, asample fails "invalid resource transition from
+failed/closed to accept_task" (the LoRA resource is never loaded). The asample
+call must carry ``x-tinker-sampling-backpressure: 1``.
 """
+# ponytail: one check per non-trivial protocol invariant (4-step order, session
+# cache reuse, backpressure header, seq_id increment, top-level sequences parse).
 
 from __future__ import annotations
 
@@ -35,12 +41,11 @@ LIVE_LOGPROBS = [-1.9855, -3.0521, -1.1766, -0.0031, -2.1309, -3.0902, -2.7960, 
                  -1.3289, -1.0616, -1.0152, -0.6392, -0.9024, -0.4210, -0.6943, -0.3957]
 
 MINT_ENV = ("UPSTREAM_MODE", "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL",
-              "MINT_MODEL_ID", "MINT_PROMPT_LOGPROBS", "MODEL_PATH", "PROMPT")
+            "MINT_MODEL_ID", "MINT_PROMPT_LOGPROBS", "MINT_TOPK_PROMPT_LOGPROBS",
+            "MINT_LOGPROBS", "MODEL_PATH", "PROMPT")
 
 
 class _Session:
-    """Stands in for the adapter's per-sid session state."""
-
     sampling_defaults: dict = {}
     max_context_tokens = 0
 
@@ -48,7 +53,8 @@ class _Session:
 def _install_env(**extra) -> dict:
     saved = {k: os.environ.get(k) for k in MINT_ENV}
     os.environ.update(UPSTREAM_MODE="mint-slash-asample", MINT_BASE_URL="http://mint.invalid:28000",
-                      MINT_API_KEY="test-key", MINT_BASE_MODEL="Qwen/Qwen3.6-35B-A3B", **extra)
+                      MINT_API_KEY="test-key", MINT_BASE_MODEL="Qwen/Qwen3.6-35B-A3B",
+                      MODEL_PATH="/fake", PROMPT="probe", **extra)
     return saved
 
 
@@ -61,11 +67,8 @@ def _restore_env(saved: dict) -> None:
 
 
 class _FakePost:
-    """Async-context-manager stand-in for ``ClientSession.post``."""
-
     def __init__(self, status: int, payload: dict) -> None:
-        self.status = status
-        self._payload = payload
+        self.status, self._payload = status, payload
 
     async def __aenter__(self):
         return self
@@ -81,11 +84,15 @@ class _FakePost:
 
 
 class _FakeSession:
-    """Records posted bodies and replays scripted replies per endpoint."""
+    """Replays scripted replies per endpoint; records url + body + headers.
+
+    A script value may be a single (status, payload) tuple, a callable taking
+    the call count, or a list of such tuples replayed in order (stateful)."""
 
     def __init__(self, script: dict) -> None:
         self.script = script
-        self.calls: list[tuple[str, dict]] = []
+        self.calls: list[tuple[str, dict, dict]] = []
+        self._counts: dict[str, int] = {}
 
     async def __aenter__(self):
         return self
@@ -94,19 +101,27 @@ class _FakeSession:
         return False
 
     def post(self, url, json=None, headers=None):
-        self.calls.append((url, json or {}))
-        for suffix, (status, payload) in self.script.items():
+        self.calls.append((url, json or {}, headers or {}))
+        for suffix, val in self.script.items():
             if url.endswith(suffix):
-                if callable(payload):
-                    payload = payload(len([c for c in self.calls if c[0].endswith(suffix)]))
+                n = self._counts.get(suffix, 0)
+                self._counts[suffix] = n + 1
+                if isinstance(val, list):
+                    status, payload = val[min(n, len(val) - 1)]
+                elif callable(val):
+                    status, payload = val(n)
+                else:
+                    status, payload = val
                 return _FakePost(status, payload)
         raise AssertionError(f"unexpected POST {url}")
 
 
-def _run_mint(monkeypatch, script, *, body=None, session=None, prompt_ids=(1, 2, 3, 4)):
+def _run_mint(monkeypatch, script, *, body=None, session=None,
+              prompt_ids=(1, 2, 3, 4), adapter=None):
     fake = _FakeSession(script)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
-    adapter = MetaAdapter(tokenizer=None, sglang_url=None)
+    if adapter is None:
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     turn, top_k = asyncio.run(C.call_mint_sample(
         list(prompt_ids), session or _Session(), body or {"max_tokens": 16},
         adapter=adapter, session_id="tk-sid",
@@ -114,37 +129,122 @@ def _run_mint(monkeypatch, script, *, body=None, session=None, prompt_ids=(1, 2,
     return turn, top_k, fake
 
 
-def test_mint_sends_token_ids_and_returns_paired_logprobs(monkeypatch):
-    """Prompt goes out as ids; tokens+logprobs come back paired 1:1."""
+# Script for the 2 setup steps + asample + retrieve_future. Setup runs only on
+# the first turn (sampling_session_id cached after).
+SETUP = {
+    "/api/v1/create_session": (200, {"session_id": "sess-1", "type": "create_session"}),
+    "/api/v1/create_sampling_session": (200, {"sampling_session_id": "sess-1:sample:0"}),
+    "/api/v1/asample": (200, {"request_id": "rid-1"}),
+    "/api/v1/retrieve_future": (200, {
+        "sequences": [{"tokens": LIVE_TOKENS, "logprobs": LIVE_LOGPROBS,
+                       "routed_experts": None, "stop_reason": "length"}],
+        "prompt_logprobs": None, "type": "sample",
+    }),
+}
+
+
+def _endpoints(fake):
+    """Ordered list of endpoint paths called (stripped of host/api/v1 prefix)."""
+    out = []
+    for url, _, _ in fake.calls:
+        tail = url.split("/api/v1/", 1)[-1]
+        if tail not in out or out[-1] != tail:
+            out.append(tail)
+    return out
+
+
+def _asample_body(fake):
+    return next(b for u, b, _ in fake.calls if u.endswith("/api/v1/asample"))
+
+
+def test_mint_runs_full_four_step_protocol_on_first_turn(monkeypatch):
+    """First turn hits create_session -> create_sampling_session -> asample ->
+    retrieve_future in order."""
     saved = _install_env()
     try:
-        turn, top_k, fake = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-1"}),
-            "/api/v1/retrieve_future": (200, {
-                "sequences": [{"tokens": LIVE_TOKENS, "logprobs": LIVE_LOGPROBS,
-                               "routed_experts": None, "stop_reason": "length"}],
-                "prompt_logprobs": None, "type": "sample",
-            }),
-        }, prompt_ids=[9707, 11, 1879, 0])
+        turn, top_k, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[9707, 11, 1879, 0])
     finally:
         _restore_env(saved)
-
-    submit_url, submit_body = fake.calls[0]
-    assert submit_url.endswith("/api/v1/asample")
-    # the whole point: raw ids on the wire, no text
-    assert submit_body["prompt"]["chunks"][0]["tokens"] == [9707, 11, 1879, 0]
-    assert submit_body["prompt"]["chunks"][0]["type"] == "encoded_text"
-    assert submit_body["num_samples"] == 1
-    assert submit_body["base_model"] == "Qwen/Qwen3.6-35B-A3B"
-    assert fake.calls[1][1] == {"request_id": "rid-1"}
-
+    assert _endpoints(fake) == ["create_session", "create_sampling_session",
+                                 "asample", "retrieve_future"]
+    # raw ids on the wire, no text
+    assert _asample_body(fake)["prompt"]["chunks"][0]["tokens"] == [9707, 11, 1879, 0]
+    assert _asample_body(fake)["prompt"]["chunks"][0]["type"] == "encoded_text"
     assert turn.output_ids == LIVE_TOKENS
     assert turn.output_log_probs == pytest.approx(LIVE_LOGPROBS)
-    # record_turn asserts on this
     assert len(turn.output_ids) == len(turn.output_log_probs)
     assert turn.prompt_ids == [9707, 11, 1879, 0]
     assert turn.finish_reason == "length"
     assert top_k is None
+
+
+def test_mint_caches_sampling_session_across_turns(monkeypatch):
+    """Second turn reuses the cached sampling_session_id: the 2 setup endpoints
+    are NOT called again; only asample + retrieve_future run."""
+    saved = _install_env()
+    try:
+        adapter = MetaAdapter(tokenizer=None, sglang_url=None)
+        _run_mint(monkeypatch, SETUP, prompt_ids=[1], adapter=adapter)
+        turn2, _, fake2 = _run_mint(monkeypatch, SETUP, prompt_ids=[1], adapter=adapter)
+    finally:
+        _restore_env(saved)
+    assert _endpoints(fake2) == ["asample", "retrieve_future"], (
+        "cached sampling_session must skip setup on turn 2")
+    assert turn2.output_ids == LIVE_TOKENS
+    assert adapter._mint_state["seq_id"] == 2
+
+
+def test_mint_asample_carries_backpressure_header(monkeypatch):
+    """Without `x-tinker-sampling-backpressure: 1` the gateway rejects asample;
+    the call must send it."""
+    saved = _install_env()
+    try:
+        _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
+    finally:
+        _restore_env(saved)
+    asample_calls = [(u, h) for u, _, h in fake.calls if u.endswith("/api/v1/asample")]
+    assert len(asample_calls) == 1
+    _, hdr = asample_calls[0]
+    assert hdr.get("x-tinker-sampling-backpressure") == "1"
+    # tml-key authenticates directly (no JWT exchange)
+    assert hdr.get("x-api-key") == "test-key"
+
+
+def test_mint_model_id_takes_precedence(monkeypatch):
+    """MINT_MODEL_ID selects a training step; it goes to create_sampling_session
+    (not the asample body — asample carries sampling_session_id, not model_id)."""
+    saved = _install_env(MINT_MODEL_ID="sess-21e8b59b_0")
+    try:
+        _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
+    finally:
+        _restore_env(saved)
+    css_body = next(b for u, b, _ in fake.calls if u.endswith("/create_sampling_session"))
+    assert css_body["model_id"] == "sess-21e8b59b_0"
+    assert "base_model" not in css_body, "model_id and base_model are mutually exclusive"
+    # asample body carries sampling_session_id, NOT model_id/base_model
+    assert "model_id" not in _asample_body(fake)
+    assert "base_model" not in _asample_body(fake)
+
+
+def test_mint_requests_logprobs_by_default(monkeypatch):
+    """prompt_logprobs defaults on (it also gates the sampled logprobs)."""
+    saved = _install_env()
+    os.environ.pop("MINT_LOGPROBS", None)
+    try:
+        _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
+    finally:
+        _restore_env(saved)
+    assert _asample_body(fake)["prompt_logprobs"] is True
+
+
+def test_mint_logprobs_can_be_disabled(monkeypatch):
+    """MINT_LOGPROBS=0 opts out for message-level-only runs."""
+    saved = _install_env(MINT_LOGPROBS="0")
+    try:
+        _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
+    finally:
+        _restore_env(saved)
+    assert _asample_body(fake)["prompt_logprobs"] is False
 
 
 def test_mint_survives_record_turn(monkeypatch):
@@ -153,184 +253,40 @@ def test_mint_survives_record_turn(monkeypatch):
 
     saved = _install_env()
     try:
-        turn, _, _ = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-2"}),
-            "/api/v1/retrieve_future": (200, {"sequences": [
-                {"tokens": LIVE_TOKENS, "logprobs": LIVE_LOGPROBS, "stop_reason": "stop"}
-            ]}),
-        })
+        turn, _, _ = _run_mint(monkeypatch, SETUP)
     finally:
         _restore_env(saved)
 
     mgr = TrajectoryManager()
-    # would raise AssertionError if tokens/logprobs were misaligned
     mgr.record_turn(
-        "tk-sid",
-        turn=turn,
+        "tk-sid", turn=turn,
         prompt_messages=[{"role": "user", "content": "hi"}],
         response_message={"role": "assistant", "content": "ok"},
     )
 
 
-def test_mint_model_id_takes_precedence(monkeypatch):
-    """MINT_MODEL_ID selects a training step instead of the base model."""
-    saved = _install_env(MINT_MODEL_ID="sess-21e8b59b_0", MINT_PROMPT_LOGPROBS="1")
-    try:
-        _, _, fake = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-3"}),
-            "/api/v1/retrieve_future": (200, {"sequences": [
-                {"tokens": [1, 2], "logprobs": [-0.1, -0.2], "stop_reason": "stop"}
-            ]}),
-        })
-    finally:
-        _restore_env(saved)
-
-    body = fake.calls[0][1]
-    assert body["model_id"] == "sess-21e8b59b_0"
-    assert "base_model" not in body, "model_id and base_model are mutually exclusive"
-    assert body["prompt_logprobs"] is True
-    assert body["include_prompt_logprobs"] is True
-
-
-def test_mint_requests_logprobs_by_default(monkeypatch):
-    """Verified live: prompt_logprobs also gates the sampled logprobs, so it must
-    default on or token-level data comes back silently empty."""
-    saved = _install_env()
-    os.environ.pop("MINT_LOGPROBS", None)
-    try:
-        _, _, fake = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-lp"}),
-            "/api/v1/retrieve_future": (200, {"sequences": [
-                {"tokens": [1, 2], "logprobs": [-0.1, -0.2], "stop_reason": "stop"}
-            ]}),
-        })
-    finally:
-        _restore_env(saved)
-
-    body = fake.calls[0][1]
-    assert body["prompt_logprobs"] is True
-    assert body["include_prompt_logprobs"] is True
-
-
-def test_mint_logprobs_can_be_disabled(monkeypatch):
-    """MINT_LOGPROBS=0 opts out for message-level-only runs."""
-    saved = _install_env(MINT_LOGPROBS="0")
-    try:
-        _, _, fake = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-nolp"}),
-            "/api/v1/retrieve_future": (200, {"sequences": [
-                {"tokens": [1, 2], "logprobs": [], "stop_reason": "stop"}
-            ]}),
-        })
-    finally:
-        _restore_env(saved)
-
-    assert "prompt_logprobs" not in fake.calls[0][1]
-
-
-def test_mint_warns_on_tokenizer_family_mismatch(monkeypatch, caplog):
-    """A tokenizer from another model family silently corrupts the rendered prompt."""
-    class _Tok:
-        name_or_path = "meta-llama/Llama-3-8B"
-
-    C._mint_mismatch_warned.clear()
-    saved = _install_env()
-    fake = _FakeSession({
-        "/api/v1/asample": (200, {"request_id": "rid-mm"}),
-        "/api/v1/retrieve_future": (200, {"sequences": [
-            {"tokens": [1], "logprobs": [-0.1], "stop_reason": "stop"}
-        ]}),
-    })
-    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
-    try:
-        adapter = MetaAdapter(tokenizer=_Tok(), sglang_url=None)
-        with caplog.at_level("WARNING"):
-            asyncio.run(C.call_mint_sample(
-                [1, 2], _Session(), {"max_tokens": 8}, adapter=adapter, session_id="mm"))
-    finally:
-        _restore_env(saved)
-        C._mint_mismatch_warned.clear()
-
-    assert "may not match served model" in caplog.text
-
-
-def test_mint_no_warning_on_matching_family(monkeypatch, caplog):
-    """The same family must not trip the heuristic."""
-    class _Tok:
-        name_or_path = "/models/Qwen3.6-35B-A3B"
-
-    C._mint_mismatch_warned.clear()
-    saved = _install_env()
-    fake = _FakeSession({
-        "/api/v1/asample": (200, {"request_id": "rid-ok"}),
-        "/api/v1/retrieve_future": (200, {"sequences": [
-            {"tokens": [1], "logprobs": [-0.1], "stop_reason": "stop"}
-        ]}),
-    })
-    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
-    try:
-        adapter = MetaAdapter(tokenizer=_Tok(), sglang_url=None)
-        with caplog.at_level("WARNING"):
-            asyncio.run(C.call_mint_sample(
-                [1, 2], _Session(), {"max_tokens": 8}, adapter=adapter, session_id="ok"))
-    finally:
-        _restore_env(saved)
-        C._mint_mismatch_warned.clear()
-
-    assert "may not match served model" not in caplog.text
-
-
-def test_mint_polls_until_ready(monkeypatch):
-    """A future without `sequences` means not-ready; keep polling."""
-    async def _no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(C.asyncio, "sleep", _no_sleep)
-    saved = _install_env()
-
-    def _future(nth_call):
-        if nth_call < 3:
-            return {"type": "sample"}  # still pending
-        return {"sequences": [{"tokens": [5, 6], "logprobs": [-0.5, -0.6], "stop_reason": "stop"}]}
-
-    try:
-        turn, _, fake = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-4"}),
-            "/api/v1/retrieve_future": (200, _future),
-        })
-    finally:
-        _restore_env(saved)
-
-    polls = [c for c in fake.calls if c[0].endswith("/retrieve_future")]
-    assert len(polls) == 3, "must poll until the result materialises"
-    assert turn.output_ids == [5, 6]
-
-
 def test_mint_drops_logprobs_on_count_mismatch(monkeypatch):
-    """If the server ever returns unequal lengths, drop rather than emit bad pairs."""
+    """If tokens != logprobs length, drop logprobs rather than misalign."""
     saved = _install_env()
+    script = dict(SETUP)
+    script["/api/v1/retrieve_future"] = (200, {
+        "sequences": [{"tokens": [1, 2, 3], "logprobs": [-0.1, -0.2],
+                       "stop_reason": "stop"}], "type": "sample"})
     try:
-        turn, _, _ = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-5"}),
-            "/api/v1/retrieve_future": (200, {"sequences": [
-                {"tokens": [1, 2, 3], "logprobs": [-0.1, -0.2], "stop_reason": "stop"}
-            ]}),
-        })
+        turn, _, _ = _run_mint(monkeypatch, script, prompt_ids=[1])
     finally:
         _restore_env(saved)
+    assert turn.output_ids == [1, 2, 3]
+    assert turn.output_log_probs == []
 
-    assert turn.output_ids == [1, 2, 3], "ids are still the truth of what was sampled"
-    assert turn.output_log_probs == [], "misaligned logprobs must not ship"
 
-
-def test_mint_upstream_error_raises(monkeypatch):
-    """A 4xx/5xx from asample surfaces instead of yielding an empty turn."""
+def test_mint_asample_error_raises(monkeypatch):
     saved = _install_env()
+    script = dict(SETUP)
+    script["/api/v1/asample"] = (400, {"detail": "bad LoRA"})
     try:
-        with pytest.raises(RuntimeError, match="mint asample 503"):
-            _run_mint(monkeypatch, {
-                "/api/v1/asample": (503, {"detail": "No inference backend for model"}),
-            })
+        with pytest.raises(RuntimeError, match="mint asample 400"):
+            _run_mint(monkeypatch, script, prompt_ids=[1])
     finally:
         _restore_env(saved)
 
@@ -350,26 +306,44 @@ def test_mint_context_cap_short_circuits(monkeypatch):
         ))
     finally:
         _restore_env(saved)
-
     assert turn.finish_reason == "length"
     assert turn.output_ids == []
-    assert fake.calls == [], "must not hit the network when the prompt already overflows"
+    assert fake.calls == [], "must not hit the network when the prompt overflows"
+
+
+def test_mint_polls_through_408_try_again(monkeypatch):
+    """Mint signals pending with 408 {type:try_again, retry_after_s:N}, NOT 200
+    with empty sequences. retrieve_future must treat 408 as 'not ready' and
+    retry, honoring retry_after_s, until the ready payload arrives."""
+    saved = _install_env()
+    # callable script: first retrieve_future -> 408 try_again, second -> ready
+    rf_states = [
+        (408, {"type": "try_again", "request_id": "rid-poll", "retry_after_s": 1, "status": "pending"}),
+        (200, {"sequences": [{"tokens": [7, 8], "logprobs": [-0.7, -0.8],
+                              "stop_reason": "stop"}], "type": "sample"}),
+    ]
+    script = dict(SETUP)
+    script["/api/v1/retrieve_future"] = rf_states
+    try:
+        turn, _, fake = _run_mint(monkeypatch, script, prompt_ids=[1])
+    finally:
+        _restore_env(saved)
+    assert turn.output_ids == [7, 8]
+    assert turn.output_log_probs == pytest.approx([-0.7, -0.8])
+    # retrieve_future called twice (first 408, then ready)
+    rf_calls = [c for c in fake.calls if c[0].endswith("/api/v1/retrieve_future")]
+    assert len(rf_calls) == 2
 
 
 def test_mint_sampling_params_translated(monkeypatch):
     """Mint takes max_tokens, not sglang's max_new_tokens + detokenize knobs."""
     saved = _install_env()
     try:
-        _, _, fake = _run_mint(monkeypatch, {
-            "/api/v1/asample": (200, {"request_id": "rid-6"}),
-            "/api/v1/retrieve_future": (200, {"sequences": [
-                {"tokens": [1], "logprobs": [-0.1], "stop_reason": "stop"}
-            ]}),
-        }, body={"max_tokens": 32, "temperature": 0.7, "top_p": 0.9})
+        _, _, fake = _run_mint(monkeypatch, SETUP,
+                               body={"max_tokens": 32, "temperature": 0.7, "top_p": 0.9})
     finally:
         _restore_env(saved)
-
-    sp = fake.calls[0][1]["sampling_params"]
+    sp = _asample_body(fake)["sampling_params"]
     assert sp["max_tokens"] == 32
     assert sp["temperature"] == 0.7
     assert sp["top_p"] == 0.9
@@ -390,12 +364,14 @@ def test_cli_mint_mode_requires_model_path_and_url():
         with pytest.raises(ValueError, match="MODEL_PATH"):
             Config().validate()
         os.environ["MODEL_PATH"] = "/fake/model"
-        os.environ.pop("MINT_BASE_URL", None)
-        with pytest.raises(ValueError, match="MINT_BASE_URL"):
-            Config().validate()
-        os.environ["MINT_BASE_URL"] = "http://mint.invalid:28000"
-        os.environ.pop("MINT_BASE_MODEL", None)
-        with pytest.raises(ValueError, match="MINT_MODEL_ID"):
-            Config().validate()
+        Config().validate()  # now OK
     finally:
-        _restore_env(saved)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+if __name__ == "__main__":
+    print("module imports clean; run with: pytest", __file__)

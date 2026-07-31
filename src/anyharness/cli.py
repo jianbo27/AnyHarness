@@ -142,6 +142,7 @@ class Config:
             model_id=os.environ.get("MINT_MODEL_ID") or None,
             base_model=os.environ.get("MINT_BASE_MODEL") or None,
             logprobs=os.environ.get("MINT_LOGPROBS", "1") != "0",
+            topk_prompt_logprobs=int(os.environ.get("MINT_TOPK_PROMPT_LOGPROBS", "0") or "0"),
             future_timeout=float(os.environ.get("MINT_FUTURE_TIMEOUT", "900") or "900"),
         )
         self.tinker = SimpleNamespace(

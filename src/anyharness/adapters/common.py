@@ -895,6 +895,10 @@ class BaseAdapter:
         if mode == "responses":
             return ResponsesUpstream(self)
         if mode == "mint-slash-asample":
+            # Per-adapter cached protocol state (sampling_session_id + seq_id).
+            # model_id/base_model fixed at construction; sampling_session built lazily.
+            self._mint_state = {"model_id": self.config.mint.model_id or "",
+                                "base_model": self.config.mint.base_model or ""}
             return MintUpstream(self)
         if mode == "tinker-slash-asample":
             # Per-adapter cached 6-step protocol state (JWT, sampling_session_id,
@@ -2141,6 +2145,52 @@ def _warn_if_tokenizer_mismatched(adapter: BaseAdapter, session_id: str | None) 
         )
 
 
+async def _mint_get_session(
+    sess: aiohttp.ClientSession,
+    base: str,
+    api_key: str,
+    state: dict,
+) -> str:
+    """Return the cached sampling_session_id, building it on first call.
+
+    Mint's gateway (tinker 0.22.x protocol, pjwt_auth_enabled=false) needs a
+    service session + a sampling session before asample — without them asample
+    fails with "invalid resource transition from failed/closed to accept_task"
+    (the LoRA resource is never loaded). No auth/token exchange (unlike tinker):
+    the tml-key authenticates every endpoint directly. sampling_session_id is
+    cached per-adapter for reuse across turns.
+    """
+    ssid = state.get("sampling_session_id")
+    if ssid:
+        return ssid
+    hdr = {"accept": "application/json", "content-type": "application/json"}
+    if api_key:
+        hdr["authorization"] = f"Bearer {api_key}"
+        hdr["x-api-key"] = api_key
+    # 1. create_session -> service session_id
+    async with sess.post(f"{base}/api/v1/create_session", json={
+        "tags": [], "user_metadata": {}, "sdk_version": _TINKER_SDK_VERSION,
+        "project_id": None, "type": "create_session"}, headers=hdr) as r:
+        if r.status >= 400:
+            raise RuntimeError(f"mint create_session {r.status}: {(await r.text())[:300]}")
+        session_id = (await r.json(content_type=None))["session_id"]
+    # 2. create_sampling_session -> sampling_session_id (base_model loads the LoRA)
+    css_body: dict[str, Any] = {
+        "session_id": session_id, "sampling_session_seq_id": 0,
+        "type": "create_sampling_session",
+    }
+    if state.get("model_id"):
+        css_body["model_id"] = state["model_id"]
+    else:
+        css_body["base_model"] = state.get("base_model") or ""
+    async with sess.post(f"{base}/api/v1/create_sampling_session", json=css_body, headers=hdr) as r:
+        if r.status >= 400:
+            raise RuntimeError(f"mint create_sampling_session {r.status}: {(await r.text())[:300]}")
+        ssid = (await r.json(content_type=None))["sampling_session_id"]
+    state["sampling_session_id"] = ssid
+    return ssid
+
+
 async def call_mint_sample(
     prompt_ids: list[int],
     session: Any,
@@ -2177,30 +2227,32 @@ async def call_mint_sample(
             return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
         sp.max_tokens = min(int(sp.max_tokens), remaining_context)
 
-    payload: dict[str, Any] = {
-        "num_samples": 1,
-        "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
-        "sampling_params": sp.to_mint(),
-    }
-    # model_id selects a specific training step; base_model uses the served base.
-    if cfg.model_id:
-        payload["model_id"] = cfg.model_id
-    else:
-        payload["base_model"] = cfg.base_model or ""
-    # Verified against a live Mint gateway: prompt_logprobs also gates the
-    # *sampled* logprobs — with it false, sequences[].logprobs comes back empty.
-    # Since token-level logprobs are the whole reason to use this mode, default
-    # it on; MINT_LOGPROBS=0 opts out for message-level-only runs.
-    if cfg.logprobs:
-        payload.update(prompt_logprobs=True, include_prompt_logprobs=True)
+    # Per-adapter cached protocol state (sampling_session_id + seq counter).
+    st = adapter._mint_state
+    seq_id = st.get("seq_id", 0)
+    st["seq_id"] = seq_id + 1
 
-    headers = {"Content-Type": "application/json"}
+    headers = {"accept": "application/json", "content-type": "application/json"}
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        headers["authorization"] = f"Bearer {api_key}"
+        headers["x-api-key"] = api_key
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
 
     async with aiohttp.ClientSession(timeout=timeout) as sess:
-        async with sess.post(f"{base}/api/v1/asample", json=payload, headers=headers) as r:
+        # create_session + create_sampling_session run only on first turn; cached after.
+        ssid = await _mint_get_session(sess, base, api_key, st)
+        asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
+        payload: dict[str, Any] = {
+            "num_samples": 1,
+            "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
+            "sampling_params": sp.to_mint(),
+            "sampling_session_id": ssid,
+            "seq_id": seq_id,
+            "prompt_logprobs": cfg.logprobs,
+            "topk_prompt_logprobs": int(cfg.topk_prompt_logprobs or 0) if cfg.logprobs else 0,
+            "type": "sample",
+        }
+        async with sess.post(f"{base}/api/v1/asample", json=payload, headers=asample_hdr) as r:
             if r.status >= 400:
                 text = await r.text()
                 logger.warning(
@@ -2252,8 +2304,10 @@ async def _mint_retrieve_future(
 ) -> dict:
     """Poll ``/api/v1/retrieve_future`` until the sample result materialises.
 
-    The endpoint returns the completed payload directly; a reply without
-    ``sequences`` means "not ready yet", so back off and retry until the deadline.
+    Two not-ready signals: (a) a 200 reply without ``sequences`` (tinker-style),
+    or (b) a 408 ``{"type":"try_again","retry_after_s":N}`` (Mint-style — the
+    gateway signals pending with 408, not 200). Both mean back off and retry.
+    Any other >=400 status is a real error.
     """
     poll_timeout = adapter.config.mint.future_timeout
     delay, waited = 0.5, 0.0
@@ -2261,10 +2315,18 @@ async def _mint_retrieve_future(
         async with sess.post(
             f"{base}/api/v1/retrieve_future", json={"request_id": request_id}, headers=headers
         ) as r:
+            data = await r.json(content_type=None) if r.status < 500 else {}
+            if r.status == 408 or (isinstance(data, dict) and data.get("type") == "try_again"):
+                # Mint pending signal: honor retry_after_s, then poll again.
+                retry_after = float(data.get("retry_after_s") or delay) if isinstance(data, dict) else delay
+                if waited >= poll_timeout:
+                    raise RuntimeError(f"mint future {request_id} not ready after {poll_timeout}s")
+                await asyncio.sleep(min(retry_after, 5.0))
+                waited += min(retry_after, 5.0)
+                continue
             if r.status >= 400:
                 text = await r.text()
                 raise RuntimeError(f"mint retrieve_future {r.status}: {text[:400]}")
-            data = await r.json(content_type=None)
         if data.get("sequences"):
             return data
         if waited >= poll_timeout:

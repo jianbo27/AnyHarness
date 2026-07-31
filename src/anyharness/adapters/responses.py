@@ -51,6 +51,8 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
     # belongs to; held here until that turn is built. See the `reasoning`
     # branch below.
     pending_reasoning = ""
+    pending_encrypted = ""
+    pending_signature = ""
     instructions = body.get("instructions")
     if instructions:
         translated.append({"role": "system", "content": instructions})
@@ -72,13 +74,19 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
             # turn stores it as `reasoning_content` ON that assistant message,
             # so it has to be re-attached here or the replay will not compare
             # equal to the stored node and the tree forks on every thinking
-            # turn. Codex also sends `encrypted_content` (opaque, not
-            # round-trippable); the plaintext summary is what we can recover.
+            # turn. Codex also sends `encrypted_content` (opaque); we now
+            # preserve it alongside the plaintext summary and signature.
             texts = [
                 p.get("text", "") for p in (item.get("summary") or [])
                 if isinstance(p, dict)
             ]
             pending_reasoning = "".join(texts)
+            enc = item.get("encrypted_content")
+            if enc:
+                pending_encrypted = enc
+            sig = item.get("signature")
+            if sig:
+                pending_signature = sig
             continue
         if itype == "message":
             role = item.get("role", "user")
@@ -96,6 +104,12 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
             if pending_reasoning and role == "assistant":
                 msg["reasoning_content"] = pending_reasoning
                 pending_reasoning = ""
+                if pending_encrypted:
+                    msg["thinking_encrypted_content"] = pending_encrypted
+                    pending_encrypted = ""
+                if pending_signature:
+                    msg["thinking_signature"] = pending_signature
+                    pending_signature = ""
             translated.append(msg)
         elif itype == "function_call":
             # assistant tool call — arguments is a JSON string
@@ -124,12 +138,24 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
                 prev.setdefault("tool_calls", []).append(tc)
                 if pending_reasoning and not prev.get("reasoning_content"):
                     prev["reasoning_content"] = pending_reasoning
+                if pending_encrypted and not prev.get("thinking_encrypted_content"):
+                    prev["thinking_encrypted_content"] = pending_encrypted
+                if pending_signature and not prev.get("thinking_signature"):
+                    prev["thinking_signature"] = pending_signature
                 pending_reasoning = ""
+                pending_encrypted = ""
+                pending_signature = ""
             else:
                 tc_msg: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": [tc]}
                 if pending_reasoning:
                     tc_msg["reasoning_content"] = pending_reasoning
                     pending_reasoning = ""
+                if pending_encrypted:
+                    tc_msg["thinking_encrypted_content"] = pending_encrypted
+                    pending_encrypted = ""
+                if pending_signature:
+                    tc_msg["thinking_signature"] = pending_signature
+                    pending_signature = ""
                 translated.append(tc_msg)
         elif itype == "function_call_output":
             # tool result — output is a string
@@ -188,8 +214,15 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
                 if text:
                     texts.append(str(text))
             joined = "".join(texts)
-            if joined:
-                blocks.append({"type": "thinking", "thinking": joined})
+            block: dict[str, Any] = {"type": "thinking", "thinking": joined}
+            enc = _get(item, "encrypted_content")
+            if enc:
+                block["encrypted_content"] = enc
+            sig = _get(item, "signature")
+            if sig:
+                block["signature"] = sig
+            if joined or enc or sig:
+                blocks.append(block)
             continue
 
         # message item: {role, content:[{type:output_text, text}, ...]}
@@ -247,8 +280,15 @@ async def _respond_responses(request, body, reply, in_tok, out_tok, stream) -> w
     msg_item: dict[str, Any] = {"id": f"msg_{secrets.token_hex(8)}", "type": "message", "role": "assistant", "status": "completed"}
     content_parts = []
     if mm.get("reasoning_content"):
-        # reasoning as a separate item (simplified — not full reasoning API)
-        output.append({"id": f"rs_{secrets.token_hex(8)}", "type": "reasoning", "summary": [{"type": "summary_text", "text": mm["reasoning_content"]}]})
+        reasoning_item: dict[str, Any] = {
+            "id": f"rs_{secrets.token_hex(8)}", "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": mm["reasoning_content"]}],
+        }
+        if mm.get("thinking_encrypted_content"):
+            reasoning_item["encrypted_content"] = mm["thinking_encrypted_content"]
+        if mm.get("thinking_signature"):
+            reasoning_item["signature"] = mm["thinking_signature"]
+        output.append(reasoning_item)
     if mm.get("content"):
         content_parts.append({"type": "output_text", "text": mm["content"]})
     msg_item["content"] = content_parts

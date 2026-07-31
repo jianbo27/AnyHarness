@@ -12,6 +12,7 @@ BaseAdapter._run_turn is pluggable via UPSTREAM_MODE
 """
 
 from anyharness.adapters._common import (
+    ThinkingBlock,
     ToolMessage,
     _build_reply_parts_from_blocks,
     _request_session_id,

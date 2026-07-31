@@ -65,18 +65,25 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
                 else:
                     translated.append({"role": "user", "content": flatten_content(b)})
         elif role == "assistant":
-            texts, thinkings, sigs, tcs = [], [], [], []
+            texts, thinkings, sigs, encs, tcs = [], [], [], [], []
             blocks = content if isinstance(content, list) else [{"type": "text", "text": flatten_content(content)}]
             for b in blocks:
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "text":
                     texts.append(b.get("text", ""))
-                elif b.get("type") == "thinking":
+                elif b.get("type") in ("thinking", "redacted_thinking"):
                     thinkings.append(b.get("thinking", ""))
                     sig = b.get("signature")
                     if sig:
                         sigs.append(sig)
+                    enc = b.get("encrypted_content")
+                    if enc:
+                        encs.append(enc)
+                    elif b.get("type") == "redacted_thinking" and not b.get("thinking"):
+                        # redacted_thinking without encrypted_content: preserve as JSON
+                        import json as _json
+                        texts.append(_json.dumps(b, ensure_ascii=False))
                 elif b.get("type") == "tool_use":
                     # drop the wire-only id; tool_call_dict keeps arguments a dict
                     tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
@@ -88,6 +95,8 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
                 # equality) to the generated leaf, which also stores it --
                 # otherwise the tree forks on every thinking turn.
                 mo["thinking_signature"] = "".join(sigs)
+            if encs:
+                mo["thinking_encrypted_content"] = "".join(encs)
             if tcs:
                 mo["tool_calls"] = tcs
             translated.append(mo)

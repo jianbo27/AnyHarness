@@ -19,6 +19,39 @@ from aiohttp import web
 from anyharness.adapters.common import sid_from_bearer, tool_call_dict
 
 
+class ThinkingBlock(dict):
+    """A thinking/reasoning block carrying plaintext + encrypted provenance.
+
+    Anthropic's extended thinking returns a ``thinking`` block with:
+    - ``thinking``: the plaintext reasoning text
+    - ``signature``: cryptographic provenance token (for ``thinking`` type)
+    - ``encrypted_content``: opaque encrypted reasoning (for ``redacted_thinking``
+      type, sent by some gateways/APIs)
+
+    This subclass normalizes both into a single block so the trajectory tree
+    can round-trip the full provenance — not just the plaintext summary. The
+    ``summary`` field is the plaintext (for ShareGPT/SFT dump readability);
+    ``signature`` and ``encrypted_content`` are the provenance tokens.
+    """
+
+    __slots__ = ()
+
+    @property
+    def summary(self) -> str:
+        """The plaintext reasoning text (for SFT/ShareGPT readability)."""
+        return self.get("thinking") or self.get("reasoning") or self.get("summary_text") or ""
+
+    @property
+    def signature(self) -> str | None:
+        """Cryptographic provenance token."""
+        return self.get("signature")
+
+    @property
+    def encrypted_content(self) -> str | None:
+        """Opaque encrypted reasoning (round-trips through the tree)."""
+        return self.get("encrypted_content")
+
+
 class ToolMessage(dict):
     """A ``role:tool`` message whose ``content`` is excluded from ``==``.
 
@@ -66,6 +99,7 @@ def _build_reply_parts_from_blocks(
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     signature_parts: list[str] = []   # extended-thinking provenance signatures
+    encrypted_parts: list[str] = []  # encrypted reasoning (redacted_thinking)
     manager_tcs: list[dict] = []
     has_tool_use = False
     for b in blocks:
@@ -80,6 +114,19 @@ def _build_reply_parts_from_blocks(
             sig = b.get("signature")
             if sig:
                 signature_parts.append(sig)
+            enc = b.get("encrypted_content")
+            if enc:
+                encrypted_parts.append(enc)
+        elif bt == "redacted_thinking":
+            # redacted_thinking carries encrypted_content (opaque provenance).
+            # If it has encrypted_content, treat as thinking-level; otherwise
+            # fall through to JSON-preserve so nothing is silently dropped.
+            enc = b.get("encrypted_content")
+            if enc:
+                encrypted_parts.append(enc)
+            else:
+                import json as _json
+                text_parts.append(_json.dumps(b, ensure_ascii=False))
         elif bt == "tool_use":
             has_tool_use = True
             manager_tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
@@ -103,6 +150,10 @@ def _build_reply_parts_from_blocks(
         # in block order to match how the trace presents thinking; downstream
         # (ShareGPT export / SFT) carries it as a provenance field.
         manager_message["thinking_signature"] = "".join(signature_parts)
+    if encrypted_parts:
+        # encrypted reasoning (redacted_thinking): opaque provenance that
+        # round-trips through the tree for APIs that require it.
+        manager_message["thinking_encrypted_content"] = "".join(encrypted_parts)
     if manager_tcs:
         manager_message["tool_calls"] = manager_tcs
     if has_tool_use:

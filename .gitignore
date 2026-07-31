@@ -20,6 +20,9 @@ venv/
 
 .env
 
+# ephemeral agent worktrees (never track — they're local scratch clones)
+.claude/worktrees/
+
 # openspec: spec-driven planning artifacts are local-only (changes + main specs)
 openspec/
 .coverage

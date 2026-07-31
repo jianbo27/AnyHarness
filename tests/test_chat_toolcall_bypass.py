@@ -1,8 +1,8 @@
-"""ChatUpstream: tool-call replays and tool-free turns both go through litellm.
+"""ChatUpstream: native HTTP (no litellm), tool-call + tool-free turns.
 
-Chat is message-level only (no token ids, no logprobs). Both tool-call-replay
-turns and tool-free turns take the single litellm path; the result carries
-content_blocks and empty output_ids/output_log_probs.
+chat is message-level only (no token ids/logprobs). Both tool-call-replay and
+tool-free turns POST to /chat/completions via aiohttp; the response is parsed
+into content blocks. Mocks aiohttp ClientSession (same pattern as completions).
 """
 
 from __future__ import annotations
@@ -37,95 +37,101 @@ class _S:
     max_context_tokens = 0
 
 
-def _litellm_resp(content="hi", tool_calls=None, finish="stop"):
-    class _M:
-        pass
-    _M.content = content
-    _M.role = "assistant"
-    _M.tool_calls = tool_calls
-    class _Ch:
-        message = _M()
-        finish_reason = finish
-        logprobs = None
-    class _R:
-        choices = [_Ch()]
-        usage = type("U", (), {"prompt_tokens": 7, "completion_tokens": 3})()
-    return _R()
+class _FakeResp:
+    def __init__(self, status, payload):
+        self.status = status
+        self._p = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *e):
+        return False
+
+    async def json(self, content_type=None):
+        return self._p
+
+    async def text(self):
+        return str(self._p)
 
 
-def test_tool_free_turn_uses_litellm(monkeypatch):
-    import litellm
-    from anyharness.adapters import MetaAdapter
+class _FakeSession:
+    def __init__(self, handler):
+        self._h = handler
+        self.posts = []
 
-    called = []
-    async def fake_acompletion(**kw):
-        called.append(kw)
-        return _litellm_resp("hi")
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    async def __aenter__(self):
+        return self
 
+    async def __aexit__(self, *e):
+        return False
+
+    def post(self, url, **kw):
+        self.posts.append((url, kw))
+        return self._h(url, kw)
+
+
+def _chat_resp(content="hi", tool_calls=None, finish="stop"):
+    msg = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {
+        "choices": [{"message": msg, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+    }
+
+
+def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3)):
+    session = _FakeSession(handler)
+    monkeypatch.setattr(__import__("anyharness.adapters.common", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:
+        from anyharness.adapters import MetaAdapter
         a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
-        r = asyncio.run(a.upstream.sample([{"role": "user", "content": "hi"}], None, {"max_tokens": 8}, _S(), "b"))
-        assert len(called) == 1, "tool-free turn must use litellm"
-        assert r.content_blocks is not None
-        assert r.turn.output_ids == []       # message-level: no ids
-        assert r.turn.output_log_probs == []  # no logprobs
-        assert r.usage == {"input_tokens": 7, "output_tokens": 3}
+        r = asyncio.run(a.upstream.sample(
+            [{"role": "user", "content": "hi"}], None, body or {"max_tokens": 8}, _S(), "b"))
+        return r, session
     finally:
         _restore(saved)
 
 
-def test_tool_call_replay_uses_litellm(monkeypatch):
-    """Tool-call replay turns also go through litellm (no raw-HTTP bypass)."""
-    import litellm
-    from anyharness.adapters import MetaAdapter
+def test_tool_free_turn_native_http(monkeypatch):
+    r, session = _run(monkeypatch, lambda url, kw: _FakeResp(200, _chat_resp("hi")))
+    assert len(session.posts) == 1
+    assert session.posts[0][0].endswith("/chat/completions")
+    payload = session.posts[0][1]["json"]
+    assert payload["model"] == "m"  # bare model name, no openai/ prefix
+    assert r.content_blocks is not None
+    assert r.turn.output_ids == []       # message-level: no ids
+    assert r.turn.output_log_probs == []  # no logprobs
+    assert r.usage == {"input_tokens": 7, "output_tokens": 3}
 
-    called = []
-    async def fake_acompletion(**kw):
-        called.append(kw)
-        return _litellm_resp("done", finish="tool_calls")
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
 
+def test_tool_call_replay_native_http(monkeypatch):
+    """Tool-call replay turns also POST directly (no litellm bypass)."""
+    tc = [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path":"x"}'}}]
+    msgs = [
+        {"role": "user", "content": "read x"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": {"path": "x"}}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "X"},
+    ]
+    session = _FakeSession(lambda url, kw: _FakeResp(200, _chat_resp("done", tool_calls=tc, finish="tool_calls")))
+    monkeypatch.setattr(__import__("anyharness.adapters.common", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:
+        from anyharness.adapters import MetaAdapter
         a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
-        msgs = [
-            {"role": "user", "content": "read x"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": {"path": "x"}}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": "X"},
-        ]
         r = asyncio.run(a.upstream.sample(msgs, None, {"max_tokens": 8}, _S(), "b"))
-        assert len(called) == 1, "tool-call replay must use litellm (no raw bypass)"
-        assert r.turn.output_ids == []        # no ids captured
+        assert len(session.posts) == 1
+        assert r.turn.output_ids == []
         assert r.turn.output_log_probs == []
     finally:
         _restore(saved)
 
 
-def test_chat_mode_no_logprobs_env(monkeypatch):
-    """SLIME_CHAT_LOGPROBS is a no-op in chat mode now."""
-    import litellm
-    from anyharness.adapters import MetaAdapter
-
-    called = []
-    async def fake_acompletion(**kw):
-        called.append(kw)
-        return _litellm_resp("hi")
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
-
-    saved = _env()
-    os.environ["SLIME_CHAT_LOGPROBS"] = "1"  # ignored now
-    try:
-        a = MetaAdapter(tokenizer=None, sglang_url=None)
-        a._inbound_auth = {}
-        r = asyncio.run(a.upstream.sample([{"role": "user", "content": "hi"}], None, {"max_tokens": 8}, _S(), "b"))
-        # logprobs was NOT requested
-        assert "logprobs" not in called[0]
-        assert r.turn.output_log_probs == []
-    finally:
-        os.environ.pop("SLIME_CHAT_LOGPROBS", None)
-        _restore(saved)
+def test_chat_upstream_error_raises(monkeypatch):
+    with pytest.raises(RuntimeError, match="chat upstream 503"):
+        _run(monkeypatch, lambda url, kw: _FakeResp(503, {"error": "down"}))

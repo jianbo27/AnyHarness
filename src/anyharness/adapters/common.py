@@ -264,21 +264,21 @@ class MessagesUpstream(_DelegatingUpstream):
 
 
 class ChatUpstream(_DelegatingUpstream):
-    """``UPSTREAM_MODE=chat``: litellm.acompletion against an OpenAI-compatible
-    endpoint. Block-level; logprobs (with vLLM return_token_ids) ship on the turn."""
+    """``UPSTREAM_MODE=chat``: native aiohttp POST to /v1/chat/completions.
+    Message-level (text blocks only, no token ids/logprobs)."""
 
     message_level = True
 
     async def sample(self, messages, tools_schema, body, session, session_id):
         self._a._last_usage = None
         # The Responses API uses FLAT tool shape ({type:function, name, parameters});
-        # the chat upstream (litellm/vLLM) needs NESTED ({type:function,
+        # the chat upstream (OpenAI/vLLM) needs NESTED ({type:function,
         # function:{name,parameters}}). Normalize once here.
         tools_schema = _nest_tools(tools_schema)
-        # Chat is message-level only: litellm returns text/tool_use blocks, no
-        # token ids or logprobs (token-level data comes from sglang /
+        # Chat is message-level only: the upstream returns text/tool_use blocks,
+        # no token ids or logprobs (token-level data comes from sglang /
         # vllm-slash-completions / tinker). Both tool-free and tool-call-replay
-        # turns go through the single litellm path.
+        # turns go through the single native HTTP path.
         turn = await self._a._call_chat_upstream(messages, tools_schema, body, session, session_id)
         return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
                                usage=self._a._last_usage)
@@ -1089,32 +1089,28 @@ class BaseAdapter:
         session: "Session",
         session_id: str | None,
     ) -> TurnRecord:
-        """Route one turn through litellm.acompletion (OpenAI-compatible upstream).
+        """Route one turn to an OpenAI-compatible /v1/chat/completions endpoint.
 
         chat mode hands the *chat-completions* shape (the tree's internal hub
-        format — already produced by ``_translate_messages``) to
-        ``litellm.acompletion``, letting litellm pick the provider/wire format.
-        The response is re-shaped to Anthropic content blocks via
-        :func:`chat_response_to_blocks`, stashed on ``self._last_content_blocks``
-        so ``_run_turn``'s messages-mode reply path builds the manager_message
-        (with tool_calls / reasoning_content) and renders the Anthropic response
-        back to Claude Code. Message-level only (no token ids / logprobs); use
-        ``vllm-slash-completions`` / ``sglang-slash-generate`` / ``tinker-slash-asample``
-        for token-level data.
+        format — already produced by ``_translate_messages``) directly to the
+        upstream via aiohttp (no litellm — its request validator rejected
+        standard tool_calls on vLLM 0.26). The response is re-shaped to Anthropic
+        content blocks via :func:`chat_response_to_blocks`, stashed on
+        ``self._last_content_blocks`` so ``_run_turn``'s messages-mode reply path
+        builds the manager_message (with tool_calls / reasoning_content) and
+        renders the Anthropic response back to Claude Code. Message-level only
+        (no token ids / logprobs); use ``vllm-slash-completions`` /
+        ``sglang-slash-generate`` / ``tinker-slash-asample`` for token-level data.
 
         Env: ``SLIME_CHAT_BASE_URL``, ``SLIME_CHAT_API_KEY``, ``SLIME_CHAT_MODEL``
         (e.g. an OpenAI-compatible gateway). Auth from the inbound request
         (Authorization/x-api-key) is forwarded via ``api_key`` when no explicit
         key is set, so a client's own credential reaches the upstream.
         """
-        import litellm
-
         from anyharness.adapters.chat import chat_response_to_blocks
 
         cfg = self.config.chat
         base_url = cfg.base_url or ""
-        # litellm appends /chat/completions to api_base, so it must end with /v1.
-        # If the caller gave a bare origin, append /v1; if already /v1, keep it.
         base_url = base_url.rstrip("/")
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
@@ -1130,57 +1126,58 @@ class BaseAdapter:
         # whose `function.arguments` is a *dict* in a replayed assistant message
         # (502), while accepting a JSON *string* (the OpenAI live-API shape). The
         # tree stores dict args (HF shape), so normalize to a JSON string for the
-        # wire unless the caller opts out via SLIME_CHAT_ARGS_AS_DICT=1. litellm
-        # does NOT re-serialize pre-existing tool_calls on the request, so we must.
+        # wire unless the caller opts out via SLIME_CHAT_ARGS_AS_DICT=1.
         args_as_dict = cfg.args_as_dict
         wire_messages = translated if args_as_dict else _stringify_tool_call_args(translated)
 
-        # litellm routes to an OpenAI-compatible endpoint via "openai/<model>".
-        # tools_schema is already OpenAI function-tool shape ({type,function:{...}}).
-        kwargs: dict[str, Any] = {
-            "model": f"openai/{model}",
+        payload: dict[str, Any] = {
+            "model": model,
             "messages": wire_messages,
             "stream": False,
-            "api_base": base_url,
-            "api_key": api_key,
         }
         if tools_schema:
-            kwargs["tools"] = tools_schema
-        # Forward sampling params (max_tokens/temperature/top_p/top_k/stop) from
-        # the request. Previously only max_tokens was forwarded — temperature/top_p/
-        # stop were silently dropped. (chat uses OpenAI field names; SamplingParams
-        # already speaks them.)
+            payload["tools"] = tools_schema
         sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
-        kwargs["max_tokens"] = int(sp.max_tokens)
+        payload["max_tokens"] = int(sp.max_tokens)
         if sp.temperature is not None:
-            kwargs["temperature"] = sp.temperature
+            payload["temperature"] = sp.temperature
         if sp.top_p is not None:
-            kwargs["top_p"] = sp.top_p
+            payload["top_p"] = sp.top_p
         if sp.top_k is not None:
-            kwargs["top_k"] = sp.top_k
+            payload["top_k"] = sp.top_k
         if sp.stop is not None:
-            kwargs["stop"] = sp.stop
-        # forward anthropic-version etc. as extra headers where supported
-        extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
-        if extra:
-            kwargs["extra_headers"] = extra
+            payload["stop"] = sp.stop
 
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        extra = {k: v for k, v in self._inbound_auth.items() if k.lower() not in ("authorization",)}
+        headers.update(extra)
+
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
         try:
-            response = await litellm.acompletion(**kwargs)
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.post(f"{base_url}/chat/completions", json=payload, headers=headers) as resp:
+                    if resp.status >= 400:
+                        text = await resp.text()
+                        raise RuntimeError(f"chat upstream {resp.status}: {text[:400]}")
+                    data = await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            self.logger.warning("[%s] sid=%s chat upstream failed: %s", self.log_prefix, session_id, exc)
+            raise
         except Exception as exc:
             self.logger.warning("[%s] sid=%s chat upstream failed: %s", self.log_prefix, session_id, exc)
             raise
 
-        blocks, stop_reason = chat_response_to_blocks(response)
+        blocks, stop_reason = chat_response_to_blocks(_AttrView(data))
         self._last_content_blocks = blocks
-        # Surface the upstream's own usage (litellm ModelResponse.usage) so
-        # SamplingResult.usage reports truthful prompt/completion token counts
-        # instead of len(local render)/0.
-        u = getattr(response, "usage", None)
-        if u is not None:
+        # Surface the upstream's own usage so SamplingResult.usage reports
+        # truthful prompt/completion token counts instead of len(local render)/0.
+        u = data.get("usage")
+        if isinstance(u, dict):
             self._last_usage = {
-                "input_tokens": getattr(u, "prompt_tokens", None),
-                "output_tokens": getattr(u, "completion_tokens", None),
+                "input_tokens": u.get("prompt_tokens"),
+                "output_tokens": u.get("completion_tokens"),
             }
 
         # Chat is message-level only: no token ids, no logprobs. Token-level data

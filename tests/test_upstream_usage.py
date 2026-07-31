@@ -88,19 +88,41 @@ class _S:
     max_context_tokens = 0
 
 
-async def _fake_acompletion_with_usage(**kw):
-    return _Resp("ok", _U(19, 64))
+class _FakeResp:
+    def __init__(self, payload):
+        self.status = 200
+        self._p = payload
+    async def __aenter__(self): return self
+    async def __aexit__(self, *e): return False
+    async def json(self, content_type=None): return self._p
+    async def text(self): return str(self._p)
 
 
-async def _fake_acompletion_no_usage(**kw):
-    return _Resp("ok", None)
+class _FakeSession:
+    def __init__(self, payload):
+        self._p = payload
+        self.posts = []
+    async def __aenter__(self): return self
+    async def __aexit__(self, *e): return False
+    def post(self, url, **kw):
+        self.posts.append((url, kw))
+        return _FakeResp(self._p)
+
+
+def _chat_payload(content="ok", usage=None):
+    return {
+        "choices": [{"message": {"role": "assistant", "content": content},
+                      "finish_reason": "stop"}],
+        "usage": usage,
+    }
 
 
 def test_chat_upstream_surfaces_usage(monkeypatch):
-    import litellm
     from anyharness.adapters import MetaAdapter
+    from anyharness.adapters import common as C
 
-    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_with_usage)
+    session = _FakeSession(_chat_payload("ok", {"prompt_tokens": 19, "completion_tokens": 64}))
+    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env("chat")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
@@ -150,10 +172,11 @@ def test_token_level_message_level_false():
 
 def test_usage_falls_back_when_upstream_omits(monkeypatch):
     """No usage on the response -> SamplingResult.usage None -> local counts."""
-    import litellm
     from anyharness.adapters import MetaAdapter
+    from anyharness.adapters import common as C
 
-    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_no_usage)
+    session = _FakeSession(_chat_payload("ok", None))  # no usage key
+    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env("chat")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)

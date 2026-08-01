@@ -227,7 +227,7 @@ class AdapterTokenizer:
                 if end_id is not None and j < n and ids[j] == end_id:
                     j += 1
                 if media_idx < len(media):
-                    _append_media_chunk(chunks, media[media_idx])
+                    self._append_media_chunk(chunks, media[media_idx])
                     media_idx += 1
                 i = j
             else:
@@ -265,6 +265,118 @@ class AdapterTokenizer:
                 log_prefix, session_id, local, served_model,
             )
 
+    # -- multimodal image chunk construction (JPEG + expected_tokens) --
+
+    _image_cfg: tuple | None = None  # cached (patch_size, merge_size, min_px, max_px)
+
+    @property
+    def image_config(self) -> tuple | None:
+        """(patch_size, merge_size, min_pixels, max_pixels) for the served VL model,
+        lazily read from the model's ``preprocessor_config.json`` (the same file HF's
+        AutoImageProcessor reads). Cached. None when the model isn't a VL model.
+
+        Used to compute ``expected_tokens`` via the smart_resize formula without
+        needing torchvision/AutoImageProcessor (which AnyHarness sandboxes often
+        lack). The formula is Qwen3-VL's (inherited from Qwen2-VL's
+        ``get_number_of_image_patches`` -> ``smart_resize``):
+
+            factor = patch_size * merge_size
+            resized_h, resized_w = smart_resize(h, w, factor, min_px, max_px)
+            patches = (resized_h // patch_size) * (resized_w // patch_size)
+            expected_tokens = patches // merge_size**2
+        """
+        if self._image_cfg is not None or not self.is_vision_capable:
+            return self._image_cfg
+        name = self.name_or_path.split(":", 1)[0]
+        try:
+            import json
+            from huggingface_hub import hf_hub_download
+            p = hf_hub_download(name, "preprocessor_config.json")
+            cfg = json.load(open(p))
+            size = cfg.get("size") or {}
+            min_px = size.get("shortest_edge", 65536)
+            max_px = size.get("longest_edge", 16777216)
+            patch = cfg.get("patch_size", 16)
+            merge = cfg.get("merge_size", 2)
+            self._image_cfg = (patch, merge, min_px, max_px)
+        except Exception:
+            self._image_cfg = None
+        return self._image_cfg
+
+    def _expected_image_tokens(self, data: bytes) -> int | None:
+        """Compute the image's expected_tokens via the smart_resize formula (no
+        torchvision dependency — pure-Python, matches Qwen3-VL's processor).
+        Returns None when no image config is available."""
+        cfg = self.image_config
+        if cfg is None:
+            return None
+        patch, merge, min_px, max_px = cfg
+        try:
+            from PIL import Image
+            import io, math
+            pil = Image.open(io.BytesIO(data))
+            w, h = pil.size
+            factor = patch * merge
+            # smart_resize: align dims to factor, clamp pixel count to [min,max]
+            h_bar = round(h / factor) * factor
+            w_bar = round(w / factor) * factor
+            if h_bar * w_bar > max_px:
+                beta = math.sqrt((h * w) / max_px)
+                h_bar = max(factor, math.floor(h / beta / factor) * factor)
+                w_bar = max(factor, math.floor(w / beta / factor) * factor)
+            elif h_bar * w_bar < min_px:
+                beta = math.sqrt(min_px / (h * w))
+                h_bar = math.ceil(h * beta / factor) * factor
+                w_bar = math.ceil(w * beta / factor) * factor
+            grid_h = h_bar // patch
+            grid_w = w_bar // patch
+            patches = grid_h * grid_w
+            return patches // (merge ** 2)
+        except Exception:
+            return None
+
+    def _append_media_chunk(self, chunks: list[dict], mb) -> None:
+        """Append the image chunk for a MediaBlock, cookbook-aligned:
+
+        base64/data-uri source -> JPEG-encoded bytes (PNG/RGBA/LA/P converted to
+        RGB JPEG, the format Qwen3-VL et al. expect) + expected_tokens from the
+        image processor. url source -> image_asset_pointer (backend fetches).
+        Non-image media falls back to an image chunk carrying its bytes."""
+        import io as _io
+        st = getattr(mb, "source_type", "")
+        mt = getattr(mb, "media_type", "") or ""
+        fmt = "jpeg" if ("jpeg" in mt or "jpg" in mt or not mt) else "png"
+        if st in ("base64", "data_uri") and getattr(mb, "data", ""):
+            import base64
+            # mb.data is the base64 payload (a str); decode to raw image bytes.
+            try:
+                raw = base64.b64decode(mb.data)
+            except Exception:
+                raw = mb.data if isinstance(mb.data, bytes) else mb.data.encode("latin-1", "replace")
+            # re-encode as JPEG (cookbook: JPEG, RGB-converted) so the backend's
+            # vision encoder gets a consistent format + we can size the PIL image.
+            try:
+                from PIL import Image
+                pil = Image.open(_io.BytesIO(raw))
+                if pil.mode in ("RGBA", "LA", "P"):
+                    pil = pil.convert("RGB")
+                buf = _io.BytesIO()
+                pil.save(buf, format="JPEG")
+                jpeg = buf.getvalue()
+                fmt = "jpeg"
+            except Exception:
+                jpeg = raw if isinstance(raw, bytes) else b""
+            data_b64 = base64.b64encode(jpeg).decode()
+            et = self._expected_image_tokens(jpeg) if jpeg else None
+            chunk = {"type": "image", "data": data_b64, "format": fmt}
+            if et is not None:
+                chunk["expected_tokens"] = et
+            chunks.append(chunk)
+        elif st == "url" and getattr(mb, "url", ""):
+            chunks.append({"type": "image_asset_pointer", "location": mb.url, "format": fmt})
+        else:
+            pass
+
     @staticmethod
     def _normalize_tool_call_args(messages: list[dict]) -> list[dict]:
         """Chat templates call .items() on tool_call arguments, so a JSON *string*
@@ -300,27 +412,6 @@ def _family(name: str) -> str:
     """Leading alphabetic run of the model name: Qwen3.6-35B-A3B -> "qwen"."""
     leaf = name.rstrip("/").split("/")[-1].lower()
     return "".join(itertools.takewhile(str.isalpha, leaf))
-
-
-def _append_media_chunk(chunks: list[dict], mb) -> None:
-    """Append the right image/media chunk for a MediaBlock to ``chunks``.
-
-    base64 source -> ``{type:"image", data, format}``; url source ->
-    ``{type:"image_asset_pointer", location, format}``. Non-image media (audio/
-    video/document) currently route to image chunks too (tinker's chunk union is
-    image-centric; a non-image medium falls back to its bytes under image, which
-    the backend rejects if it can't decode — better than silent drop)."""
-    mt = getattr(mb, "media_type", "") or ""
-    fmt = "png"
-    if "jpeg" in mt or "jpg" in mt:
-        fmt = "jpeg"
-    st = getattr(mb, "source_type", "")
-    if st in ("base64", "data_uri") and getattr(mb, "data", ""):
-        chunks.append({"type": "image", "data": mb.data, "format": fmt})
-    elif st == "url" and getattr(mb, "url", ""):
-        chunks.append({"type": "image_asset_pointer", "location": mb.url, "format": fmt})
-    else:
-        pass
 
 
 def _render_token_ids(

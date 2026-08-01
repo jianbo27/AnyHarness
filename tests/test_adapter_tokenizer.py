@@ -91,3 +91,46 @@ def test_no_vision_placeholder_falls_back_to_single_chunk():
         tools=None, add_generation_prompt=True)
     assert len(chunks) == 1
     assert chunks[0]["type"] == "encoded_text"
+
+
+def test_expected_image_tokens_matches_backend(atok):
+    """The pure-Python smart_resize formula computes expected_tokens without
+    torchvision, matching what the tinker/mint backend's vision encoder expects.
+
+    Verified against tinker-prod: a 64x64 image yields 64 tokens (min_pixels=65536
+    resizes the small image up). The backend rejects a wrong count
+    ("Expected N tokens, got M from image")."""
+    import io
+    from PIL import Image
+    # 64x64 red square -> backend said 64
+    pil = Image.new("RGB", (64, 64), (255, 0, 0))
+    buf = io.BytesIO(); pil.save(buf, format="JPEG")
+    assert atok._expected_image_tokens(buf.getvalue()) == 64
+    # small images all hit min_pixels and resize to the same patch count
+    for sz in (8, 32, 64, 128):
+        pil = Image.new("RGB", (sz, sz), (0, 0, 0))
+        buf = io.BytesIO(); pil.save(buf, format="JPEG")
+        assert atok._expected_image_tokens(buf.getvalue()) == 64
+    # image_config reflects Qwen3-VL defaults read from preprocessor_config.json
+    assert atok.image_config == (16, 2, 65536, 16777216)
+
+
+def test_image_chunk_jpeg_reencode_and_expected_tokens(atok):
+    """render_prompt_chunks emits an image chunk with JPEG bytes + expected_tokens
+    for a base64 (PNG) source — the cookbook alignment the vision encoder needs."""
+    import io, base64
+    from PIL import Image
+    pil = Image.new("RGBA", (64, 64), (255, 0, 0, 255))  # RGBA PNG -> JPEG
+    buf = io.BytesIO(); pil.save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode()
+    msgs = [{"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+    ]}]
+    chunks = atok.render_prompt_chunks(msgs, tools=None, add_generation_prompt=True)
+    img = next(c for c in chunks if c["type"] == "image")
+    assert img["format"] == "jpeg"  # re-encoded from PNG
+    assert img["expected_tokens"] == 64
+    # data decodes to valid JPEG bytes
+    assert base64.b64decode(img["data"])[:2] == b"\xff\xd8"  # JPEG SOI marker
+

@@ -268,6 +268,23 @@ class AdapterTokenizer:
     # -- multimodal image chunk construction (JPEG + expected_tokens) --
 
     _image_cfg: tuple | None = None  # cached (patch_size, merge_size, min_px, max_px)
+    _image_processor = None  # lazily loaded AutoImageProcessor (needs torchvision)
+
+    @property
+    def image_processor(self):
+        """The HF AutoImageProcessor for this VL model (lazy; None when no
+        vision_config or torchvision unavailable). Preferred path for
+        expected_tokens (handles non-Qwen-VL models whose smart_resize differs);
+        falls back to the pure-Python formula when torchvision is absent."""
+        if self._image_processor is not None or not self.is_vision_capable:
+            return self._image_processor
+        name = self.name_or_path.split(":", 1)[0]
+        try:
+            from transformers.models.auto.image_processing_auto import AutoImageProcessor
+            self._image_processor = AutoImageProcessor.from_pretrained(name)
+        except Exception:
+            self._image_processor = None
+        return self._image_processor
 
     @property
     def image_config(self) -> tuple | None:
@@ -304,9 +321,25 @@ class AdapterTokenizer:
         return self._image_cfg
 
     def _expected_image_tokens(self, data: bytes) -> int | None:
-        """Compute the image's expected_tokens via the smart_resize formula (no
-        torchvision dependency — pure-Python, matches Qwen3-VL's processor).
-        Returns None when no image config is available."""
+        """Compute the image's expected_tokens. Prefers the HF AutoImageProcessor
+        (handles any VL model's smart_resize variant) when torchvision is available;
+        falls back to the pure-Python smart_resize formula (Qwen-VL family, no
+        torchvision dependency) otherwise. Returns None when neither is available."""
+        # preferred: official image processor (torchvision path)
+        proc = self.image_processor
+        if proc is not None and hasattr(proc, "get_number_of_image_patches"):
+            try:
+                from PIL import Image
+                import io
+                pil = Image.open(io.BytesIO(data))
+                if pil.mode in ("RGBA", "LA", "P"):
+                    pil = pil.convert("RGB")
+                w, h = pil.size
+                merge = getattr(proc, "merge_size", 2) or 2
+                patches = proc.get_number_of_image_patches(h, w, images_kwargs={})
+                return patches // (merge ** 2)
+            except Exception:
+                pass  # fall through to the formula
         cfg = self.image_config
         if cfg is None:
             return None

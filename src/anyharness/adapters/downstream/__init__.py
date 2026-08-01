@@ -90,12 +90,15 @@ def flatten_content(c: Any) -> str:
 def tool_call_dict(name: str, arguments: dict | None) -> dict:
     """Canonical OpenAI-shape tool call stored on manager_message.
 
-    arguments stays a dict (not a JSON string): the chat template needs a
-    mapping, and the trajectory manager matches history by dict equality, so a
-    sampled leaf and its replayed echo compare equal regardless of key order.
-    The wire-only tool-call id is dropped for the same reason.
+    Returns a :class:`~anyharness.adapters.downstream.tools.ToolCall` (a dict
+    subclass — ``==``/``json.dumps``/``.get()`` are unchanged). arguments stays a
+    dict (not a JSON string): the chat template needs a mapping, and the trajectory
+    manager matches history by dict equality, so a sampled leaf and its replayed
+    echo compare equal regardless of key order. The wire-only tool-call id is
+    dropped for the same reason.
     """
-    return {"type": "function", "function": {"name": name, "arguments": arguments or {}}}
+    from anyharness.adapters.downstream.tools import ToolCall
+    return ToolCall({"type": "function", "function": {"name": name, "arguments": arguments or {}}})
 
 def sid_from_bearer(request: web.Request) -> str | None:
     """sid from the Authorization: Bearer <sid> header, or None if absent."""
@@ -128,4 +131,13 @@ from anyharness.adapters.downstream.impls import (  # noqa: E402
     MessagesDownstream,
     ChatDownstream,
     ResponsesDownstream,
+)
+from anyharness.adapters.downstream.tools import (  # noqa: E402
+    ToolDef,
+    ToolCall,
+    ToolArg,
+    ToolCallParam,
+    ToolResult,
+    tool_def_from_dict,
+    tool_call_from_dict,
 )

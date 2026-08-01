@@ -12,7 +12,17 @@ BaseAdapter._run_turn is pluggable via UPSTREAM_MODE
 """
 
 from anyharness.adapters._common import (
+    ContentBlock,
+    TextBlock,
+    ToolUseBlock,
     ThinkingBlock,
+    RedactedThinkingBlock,
+    CodeBlock,
+    MediaBlock,
+    ImageBlock,
+    VideoBlock,
+    AudioBlock,
+    DocumentBlock,
     ToolMessage,
     block_from_dict,
     _build_reply_parts_from_blocks,
@@ -25,12 +35,26 @@ from anyharness.adapters.chat import (
     _translate_chat,
     chat_response_to_blocks,
 )
-from anyharness.adapters.midstream import BaseAdapter
+from anyharness.adapters.midstream import BaseAdapter, MultimodalProcessor
 from anyharness.adapters.downstream import (
     DownstreamFormat,
     MessagesDownstream,
     ChatDownstream,
     ResponsesDownstream,
+    ToolDef,
+    ToolCall,
+    ToolArg,
+    ToolCallParam,
+    ToolResult,
+    tool_def_from_dict,
+    tool_call_from_dict,
+)
+from anyharness.adapters.upstream import (
+    PromptChunk,
+    EncodedTextChunk,
+    ImageChunk,
+    ImageAssetPointerChunk,
+    chunk_from_dict,
 )
 from anyharness.adapters.messages import (
     _build_reply_parts,

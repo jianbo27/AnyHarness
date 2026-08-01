@@ -1,0 +1,297 @@
+"""Sampling upstream core: shared types, the token-level protocol, and the
+adapter-delegating mixin shared by the per-backend files (sglang/completions/
+mint/tinker).
+
+A *sampling* upstream is token-level (TITO): it takes raw prompt token ids and
+returns output token ids + logprobs. This is distinct from the block-level
+:class:`~anyharness.adapters.upstream.serverupstream.ServerUpstream` tree
+(messages/chat/responses), which returns Anthropic content blocks.
+
+``BaseAdapter`` is referenced only in annotations (duck-typed at runtime via
+``adapter.config.*``/``adapter._mint_state``), imported under TYPE_CHECKING to
+keep the runtime edge midstream -> samplingupstream (not the reverse).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import logging
+from typing import TYPE_CHECKING, Any
+
+from anyharness.trajectory import TopkLogprobs, TurnRecord
+
+if TYPE_CHECKING:  # erase the samplingupstream -> midstream runtime edge
+    from anyharness.adapters.midstream import BaseAdapter
+
+logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class Session:
+    """Per-sid adapter state: sampling defaults and context budget.
+
+    Trajectory state lives in the shared TrajectoryManager (BaseAdapter.manager),
+    not here.
+    """
+
+    sampling_defaults: dict = dataclasses.field(default_factory=dict)
+    max_context_tokens: int = 0
+
+
+@dataclasses.dataclass
+class SamplingParams:
+    """Sampling parameters parsed once from the request body + session defaults.
+
+    A neutral representation each upstream reads to build its wire-specific
+    sampling payload (sglang adds detokenize knobs; completions/mint drop
+    them; chat/responses forward temperature/top_p/stop — a fix, previously
+    dropped). Replaces the sglang-shaped ``_sampling_params`` dict.
+    """
+
+    temperature: float | None = None
+    max_tokens: int = 4096
+    top_p: float | None = None
+    top_k: int | None = None
+    stop: list | str | None = None
+    seed: int | None = None
+
+    @classmethod
+    def from_body(
+        cls,
+        body: dict,
+        session: "Session",
+        *,
+        max_token_keys: tuple[str, ...],
+        stop_keys: tuple[str, ...],
+    ) -> "SamplingParams":
+        """Parse from body, merging session.sampling_defaults (verbatim from the
+        old ``_sampling_params``: defaults underwrite, body overrides)."""
+        sp = cls()
+        # session defaults underwrite everything
+        defaults = session.sampling_defaults or {}
+        sp.temperature = defaults.get("temperature")
+        sp.max_tokens = defaults.get("max_new_tokens", sp.max_tokens)
+        sp.top_p = defaults.get("top_p")
+        sp.top_k = defaults.get("top_k")
+        sp.stop = defaults.get("stop")
+        sp.seed = defaults.get("seed")
+        # body overrides
+        for key in max_token_keys:
+            if body.get(key) is not None:
+                sp.max_tokens = min(int(sp.max_tokens), int(body[key]))
+                break
+        if "temperature" in body:
+            sp.temperature = body["temperature"]
+        if "top_p" in body:
+            sp.top_p = body["top_p"]
+        if "top_k" in body:
+            sp.top_k = body["top_k"]
+        for key in stop_keys:
+            if body.get(key):
+                sp.stop = body[key]
+                break
+        return sp
+
+    def to_sglang(self) -> dict[str, Any]:
+        """sglang /generate sampling_params: max_tokens -> max_new_tokens +
+        the detokenize knobs AnyHarness relies on (no_stop_trim keeps stop
+        tokens in the captured sequence)."""
+        sp: dict[str, Any] = {
+            "skip_special_tokens": False,
+            "spaces_between_special_tokens": False,
+            "no_stop_trim": True,
+            "max_new_tokens": int(self.max_tokens),
+        }
+        if self.temperature is not None:
+            sp["temperature"] = self.temperature
+        if self.top_p is not None:
+            sp["top_p"] = self.top_p
+        if self.top_k is not None:
+            sp["top_k"] = self.top_k
+        if self.stop is not None:
+            sp["stop"] = self.stop
+        if self.seed is not None:
+            sp["seed"] = self.seed
+        return sp
+
+    def to_completions(self) -> dict[str, Any]:
+        """vLLM /v1/completions: max_tokens + temperature/top_p/top_k/stop."""
+        sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
+        for k in ("temperature", "top_p", "top_k", "stop", "seed"):
+            v = getattr(self, k)
+            if v is not None:
+                sp[k] = v
+        return sp
+
+    def to_mint(self) -> dict[str, Any]:
+        """Mint asample: max_tokens + the fields Mint accepts."""
+        sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
+        for k in ("temperature", "top_p", "top_k", "stop", "seed"):
+            v = getattr(self, k)
+            if v is not None:
+                sp[k] = v
+        return sp
+
+    def to_tinker(self) -> dict[str, Any]:
+        """Tinker asample SamplingParams: same shape as to_mint (the TM gateway
+        accepts the same SamplingParams fields as Mint)."""
+        return self.to_mint()
+
+    @classmethod
+    def for_turn(
+        cls,
+        prompt_ids: list[int],
+        body: dict,
+        session: "Session",
+        adapter: "BaseAdapter",
+    ) -> tuple["SamplingParams", bool]:
+        """Build the SamplingParams for one upstream turn, centralizing the
+        from_body parse + context-budget clamp that every call_* backend repeats.
+
+        Returns ``(sp, over_budget)``: ``sp`` is the parsed SamplingParams with
+        ``max_tokens`` clamped to the remaining context budget; ``over_budget`` is
+        True when the prompt already exceeds ``session.max_context_tokens`` (the
+        caller short-circuits with an empty length-finished TurnRecord in that
+        case — the return *shape* differs per backend, so this method flags the
+        condition rather than building the record).
+        """
+        sp = cls.from_body(
+            body, session,
+            max_token_keys=adapter.max_token_keys, stop_keys=adapter.stop_keys,
+        )
+        over_budget = False
+        if session.max_context_tokens > 0:
+            remaining_context = session.max_context_tokens - len(prompt_ids)
+            if remaining_context <= 0:
+                over_budget = True
+            else:
+                sp.max_tokens = min(int(sp.max_tokens), remaining_context)
+        return sp, over_budget
+
+
+@dataclasses.dataclass(frozen=True)
+class SamplingResult:
+    """One upstream turn. Exactly one of (content_blocks | token-level ids) is
+    meaningful; the consumer branches on ``content_blocks``, not on a mode string.
+
+    Block-level backends (messages/chat/responses) set ``content_blocks`` and leave
+    ``turn.output_ids`` empty; token-level backends (sglang/mint) leave
+    ``content_blocks`` None and populate ``turn.output_ids``/``output_log_probs``.
+    ``top_logprobs`` carries the per-turn top-k (sglang only) that used to live on
+    the ``_last_top_logprobs`` side-effect channel.
+    """
+
+    turn: TurnRecord
+    content_blocks: list[dict] | None = None
+    top_logprobs: list | None = None
+    # Upstream-reported token counts (None = token-level backend, or upstream
+    # omitted usage; caller falls back to len(prompt_ids)/len(turn.output_ids)).
+    # Keys: input_tokens, output_tokens.
+    usage: dict | None = None
+
+
+class SamplingUpstream:
+    """Token-level upstream: samples raw token ids + logprobs.
+
+    Implementations (sglang/completions/mint) return ``SamplingResult`` with
+    ``turn.output_ids`` populated (real TITO token ids) and ``content_blocks=None``.
+    The pipeline decodes the ids → ``parse_model_output`` → ``_build_reply``.
+    No thinking signature (the raw text doesn't carry cryptographic provenance —
+    that only exists in Anthropic content blocks returned by ServerUpstream).
+    """
+
+
+    async def sample(
+        self,
+        messages: list[dict],
+        tools_schema: list[dict] | None,
+        body: dict,
+        session: "Session",
+        session_id: str | None,
+        *,
+        inbound_auth: dict | None = None,
+        downstream_format: str = "messages",
+    ) -> SamplingResult:
+        raise NotImplementedError
+
+
+class _DelegatingSamplingUpstream(SamplingUpstream):
+    """Base for token-level upstream impls: holds the adapter, delegates to its
+    ``call_*`` module functions. Token-level (inherits from SamplingUpstream)."""
+
+    def __init__(self, adapter: "BaseAdapter") -> None:
+        self._a = adapter
+
+
+# mint/tinker share this: both render the chat template locally, so a tokenizer
+# from a different family yields a prompt the server misreads. Module-level set
+# dedups the warning across turns.
+_mint_mismatch_warned: set[str] = set()
+
+
+def _warn_if_tokenizer_mismatched(adapter: "BaseAdapter", session_id: str | None) -> None:
+    """Warn once when the local tokenizer looks unrelated to the served model.
+
+    mint/tinker mode renders the chat template locally, so a tokenizer from a
+    different model family silently produces a prompt the server never expects —
+    the symptom is the model echoing the prompt back rather than answering it,
+    which is easy to mistake for a bad checkpoint. Only a heuristic (the served
+    name is free-form), so this warns rather than raises.
+    """
+    served = adapter.config.mint.base_model or ""
+    tok = getattr(adapter, "tokenizer", None)
+    local = str(getattr(tok, "name_or_path", "") or "")
+    if not served or not local:
+        return
+    key = f"{local}->{served}"
+    if key in _mint_mismatch_warned:
+        return
+
+    def _family(name: str) -> str:
+        """Leading alphabetic run of the model name: Qwen3.6-35B-A3B -> "qwen"."""
+        leaf = name.rstrip("/").split("/")[-1].lower()
+        return "".join(itertools.takewhile(str.isalpha, leaf))
+
+    if _family(local) != _family(served):
+        _mint_mismatch_warned.add(key)
+        adapter.logger.warning(
+            "[%s] sid=%s local tokenizer %r may not match served model %r; mint "
+            "mode renders the chat template locally, so a mismatch yields prompts "
+            "the server misreads (often echoing the prompt back). Point MODEL_PATH "
+            "at the served model's tokenizer.",
+            adapter.log_prefix, session_id, local, served,
+        )
+
+
+# Stainless headers + SDK version the tinker/mint gateway expects (captured from
+# the official SDK 0.24.0's actual request; notably it does NOT send
+# x-stainless-lang). Shared by mint.py (create_session sdk_version) and tinker.py
+# (full header set + JWT refresh).
+_TINKER_SDK_VERSION = "0.24.0"
+_TINKER_STAINLESS_HEADERS = {
+    "accept": "application/json",
+    "content-type": "application/json",
+    "user-agent": f"AsyncTinker/Python {_TINKER_SDK_VERSION}",
+    "x-stainless-package-version": _TINKER_SDK_VERSION,
+    "x-stainless-os": "Linux",
+    "x-stainless-arch": "x64",
+    "x-stainless-runtime": "CPython",
+    "x-stainless-runtime-version": "3.14.5",
+    "x-stainless-async": "async:asyncio",
+}
+# Refresh the JWT well inside its ~60min TTL to avoid a race at the boundary.
+_TINKER_JWT_REFRESH_SECS = 3000  # 50min
+
+
+__all__ = [
+    "Session",
+    "SamplingParams",
+    "SamplingResult",
+    "SamplingUpstream",
+    "_DelegatingSamplingUpstream",
+    "_warn_if_tokenizer_mismatched",
+    "_TINKER_SDK_VERSION",
+    "_TINKER_STAINLESS_HEADERS",
+    "_TINKER_JWT_REFRESH_SECS",
+]

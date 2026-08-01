@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import itertools
 import json
 import logging
 import os
@@ -55,8 +54,15 @@ from anyharness.adapters.upstream import (
     call_completions,
     call_mint_sample,
     call_tinker_sample,
+    # Anthropic-messages response parsers (serverupstream owns them now; the
+    # bare-name calls in _call_messages_upstream below must resolve at module
+    # scope — importing them here fixes the latent NameError where the messages
+    # path called them without an import).
+    _parse_messages_json,
+    _consume_messages_sse,
 )
 from anyharness.adapters.downstream import _health
+from anyharness.adapters.midstream.multimodal import MultimodalProcessor
 
 if TYPE_CHECKING:  # type: ignore[fixed]
     pass
@@ -83,48 +89,22 @@ class Reply:
     finish_reason: str
     wire: Any
 
-def _render_token_ids(
-    messages: list[dict],
-    tokenizer,
-    *,
-    tools: list[dict] | None,
-    add_generation_prompt: bool = True,
-) -> list[int]:
-    """Render a chat-message list to token ids with the served chat template."""
-    # Chat templates call .items() on tool_call arguments, so a JSON *string*
-    # (the OpenAI wire shape some harnesses replay) breaks rendering. Normalize
-    # string arguments to dicts for the template; the tree is untouched.
-    renderable = messages
-    if any(isinstance(m, dict) and m.get("tool_calls") for m in messages):
-        renderable = []
-        for m in messages:
-            if not (isinstance(m, dict) and isinstance(m.get("tool_calls"), list)):
-                renderable.append(m)
-                continue
-            m2 = dict(m)
-            m2["tool_calls"] = []
-            for tc in m["tool_calls"]:
-                tc2 = tc if isinstance(tc, dict) else tc
-                if isinstance(tc2, dict):
-                    tc2 = dict(tc2)
-                    fn = tc2.get("function")
-                    if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                        fn = dict(fn)
-                        try:
-                            fn["arguments"] = json.loads(fn["arguments"] or "{}")
-                        except json.JSONDecodeError:
-                            fn["arguments"] = {"_raw": fn["arguments"]}
-                        tc2["function"] = fn
-                m2["tool_calls"].append(tc2)
-            renderable.append(m2)
-    enc = tokenizer.apply_chat_template(
-        renderable,
-        tools=tools,
-        tokenize=True,
-        add_generation_prompt=add_generation_prompt,
-    )
-    ids = enc["input_ids"] if hasattr(enc, "__getitem__") and "input_ids" in enc else enc
-    return list(ids)
+
+# AdapterTokenizer + its _VISION_PLACEHOLDER_TOKENS const / _family helper / the
+# _render_token_ids + _render_prompt_chunks test-surface shims are split out to
+# midstream/tokenizer.py (the vocab half of this module; the pixel half already
+# lives in midstream/multimodal.py as MultimodalProcessor). Re-exported here so
+# ``from anyharness.adapters.midstream import AdapterTokenizer / _render_token_ids``
+# and the test imports keep working unchanged.
+from anyharness.adapters.midstream.tokenizer import (
+    AdapterTokenizer,
+    _VISION_PLACEHOLDER_TOKENS,
+    _family,
+    _render_token_ids,
+    _render_prompt_chunks,
+)
+
+
 class _AttrView:
     """Read-only attribute view over a parsed JSON dict.
 
@@ -260,7 +240,7 @@ class BaseAdapter:
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
     ) -> None:
-        self.tokenizer = tokenizer
+        self.tokenizer = AdapterTokenizer(tokenizer) if tokenizer is not None else tokenizer
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
         # The single source of truth for all run settings. Defaults to a Config()
         # built from the current env so direct construction (tests, probes) works
@@ -378,7 +358,23 @@ class BaseAdapter:
         tok = self.tokenizer
         if tok is None:
             return []
-        return _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
+        return tok.render_prompt_ids(translated, tools=tools_schema, add_generation_prompt=True)
+
+    def _render_prompt_chunks_for(
+        self, translated: list[dict], tools_schema: list[dict] | None
+    ) -> list[dict] | None:
+        """Render messages to tinker/mint ``prompt.chunks`` with image blocks
+        interleaved as ``image``/``image_asset_pointer`` chunks at their positions.
+
+        Returns ``None`` when no tokenizer is configured (the call_* builds a
+        single encoded_text chunk from prompt_ids). When the messages carry no
+        media, this returns one encoded_text chunk wrapping the whole prompt —
+        byte-identical to the prompt_ids path."""
+        tok = self.tokenizer
+        if tok is None:
+            return None
+        return tok.render_prompt_chunks(translated, tools=tools_schema,
+                                        add_generation_prompt=True)
 
     def _completions_url(self) -> str:
         """The base URL for the completions upstream (SLIME_COMPLETIONS_BASE_URL),

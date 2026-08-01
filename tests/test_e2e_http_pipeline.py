@@ -106,6 +106,7 @@ async def _run_pipeline(tmp_path, body1, body2, with_tool=True):
         return (
             TurnRecord(prompt_ids=[], output_ids=[], finish_reason=finish, output_log_probs=[]),
             blocks,
+            None,  # usage (the real _call_messages_upstream returns a (turn, blocks, usage) triple)
         )
 
     adapter._call_messages_upstream = _canned.__get__(adapter)

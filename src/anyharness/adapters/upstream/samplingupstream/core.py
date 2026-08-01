@@ -23,6 +23,7 @@ from anyharness.trajectory import TopkLogprobs, TurnRecord
 
 if TYPE_CHECKING:  # erase the samplingupstream -> midstream runtime edge
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, UpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +179,8 @@ class SamplingResult:
     Block-level backends (messages/chat/responses) set ``content_blocks`` and leave
     ``turn.output_ids`` empty; token-level backends (sglang/mint) leave
     ``content_blocks`` None and populate ``turn.output_ids``/``output_log_probs``.
-    ``top_logprobs`` carries the per-turn top-k (sglang only) that used to live on
-    the ``_last_top_logprobs`` side-effect channel.
+    ``top_logprobs`` carries the per-turn top-k (sglang only), carried by value
+    on the response (no side-channel).
     """
 
     turn: TurnRecord
@@ -202,17 +203,12 @@ class SamplingUpstream:
     """
 
 
-    async def sample(
-        self,
-        messages: list[dict],
-        tools_schema: list[dict] | None,
-        body: dict,
-        session: "Session",
-        session_id: str | None,
-        *,
-        inbound_auth: dict | None = None,
-        downstream_format: str = "messages",
-    ) -> SamplingResult:
+    async def sample(self, req: "UpStreamRequest") -> "UpStreamResponse":
+        """One upstream turn. Takes a single UpStreamRequest carrier (messages,
+        tools_schema, body, session, session_id, inbound_auth — MidStreamRequest
+        satisfies this and adds prompt_ids/downstream_format) and returns an
+        UpStreamResponse (IS-A SamplingResult, so the MidStreamResponse pipeline
+        consumes it unchanged)."""
         raise NotImplementedError
 
 

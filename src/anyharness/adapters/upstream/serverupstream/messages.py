@@ -26,6 +26,7 @@ from anyharness.adapters.upstream.serverupstream.core import _DelegatingServerUp
 
 if TYPE_CHECKING:
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, MessagesUpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -35,13 +36,16 @@ class MessagesUpstream(_DelegatingServerUpstream):
     from hub messages when the downstream wire is chat/responses). Block-level."""
 
 
-    async def sample(self, messages, tools_schema, body, session, session_id,
-                     *, inbound_auth=None, downstream_format="messages"):
-        turn, blocks = await self._a._call_messages_upstream(
+    async def sample(self, req: "UpStreamRequest") -> "MessagesUpStreamResponse":
+        messages, tools_schema, body = req.messages, req.tools_schema, req.body
+        session_id, inbound_auth = req.session_id, req.inbound_auth
+        downstream_format = getattr(req, "downstream_format", "messages")
+        turn, blocks, usage = await self._a._call_messages_upstream(
             body, session_id, translated=messages, tools_schema=tools_schema,
             inbound_auth=inbound_auth or {}, downstream_format=downstream_format,
         )
-        return SamplingResult(turn=turn, content_blocks=blocks, usage=self._a._last_usage)
+        from anyharness.adapters.types import MessagesUpStreamResponse
+        return MessagesUpStreamResponse(turn=turn, content_blocks=blocks, usage=usage)
 
 
 def _parse_messages_json(data: dict) -> tuple[str, str, int, int, list[dict]]:

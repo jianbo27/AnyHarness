@@ -22,6 +22,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
 
 if TYPE_CHECKING:
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, CompletionsUpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +40,9 @@ class CompletionsUpstream(_DelegatingSamplingUpstream):
     """
 
 
-    async def sample(self, messages, tools_schema, body, session, session_id,
-                     *, inbound_auth=None, downstream_format="messages"):
+    async def sample(self, req: "UpStreamRequest") -> "CompletionsUpStreamResponse":
+        messages, tools_schema, body = req.messages, req.tools_schema, req.body
+        session, session_id, inbound_auth = req.session, req.session_id, req.inbound_auth
         # Same render path as sglang: the server's /tokenize renders the chat
         # template itself (TITO-safe: ids from the server, not re-encoded text),
         # falling back to local render. The completions endpoint then takes
@@ -57,7 +59,8 @@ class CompletionsUpstream(_DelegatingSamplingUpstream):
             inbound_auth=inbound_auth or {}, image_data=image_data,
         )
         k = self._a.config.completions.top_logprobs or None
-        return SamplingResult(
+        from anyharness.adapters.types import CompletionsUpStreamResponse
+        return CompletionsUpStreamResponse(
             turn=turn,
             top_logprobs=_completions_topk_to_typed(top_k, k or 0, self._a.tokenizer),
         )

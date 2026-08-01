@@ -19,30 +19,26 @@ from anyharness.adapters.upstream.samplingupstream.core import SamplingResult, S
 
 if TYPE_CHECKING:  # erase the serverupstream -> midstream runtime edge
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, UpStreamResponse
 
 
 class ServerUpstream:
     """Block-level upstream: returns Anthropic-structured content blocks.
 
-    Implementations (messages/chat/responses) return ``SamplingResult`` with
-    ``content_blocks`` populated (text/thinking/tool_use blocks carrying
-    signature + encrypted_content) and ``turn.output_ids=[]``. The pipeline
-    builds the reply directly from the blocks via ``_reply_from_content_blocks``,
-    preserving thinking signature + encrypted_content — no parse_model_output.
+    Implementations (messages/chat/responses) return an ``UpStreamResponse``
+    (IS-A SamplingResult) with ``content_blocks`` populated (text/thinking/
+    tool_use blocks carrying signature + encrypted_content) and
+    ``turn.output_ids=[]``. The pipeline builds the reply directly from the
+    blocks via ``_reply_from_content_blocks``, preserving thinking signature +
+    encrypted_content — no parse_model_output.
     """
 
 
-    async def sample(
-        self,
-        messages: list[dict],
-        tools_schema: list[dict] | None,
-        body: dict,
-        session: "Session",
-        session_id: str | None,
-        *,
-        inbound_auth: dict | None = None,
-        downstream_format: str = "messages",
-    ) -> SamplingResult:
+    async def sample(self, req: "UpStreamRequest") -> "UpStreamResponse":
+        """One block-level upstream turn. Takes a single UpStreamRequest carrier
+        and returns an UpStreamResponse (the ServerUpStreamResponse subtree —
+        IS-A SamplingResult, so the MidStreamResponse pipeline consumes it
+        unchanged)."""
         raise NotImplementedError
 
 

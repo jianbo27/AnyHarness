@@ -38,6 +38,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
 
 if TYPE_CHECKING:
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, TinkerUpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -52,15 +53,17 @@ class TinkerUpstream(_DelegatingSamplingUpstream):
     that mint's two-step Bearer flow does not."""
 
 
-    async def sample(self, messages, tools_schema, body, session, session_id,
-                     *, inbound_auth=None, downstream_format="messages"):
+    async def sample(self, req: "UpStreamRequest") -> "TinkerUpStreamResponse":
+        messages, tools_schema, body = req.messages, req.tools_schema, req.body
+        session, session_id = req.session, req.session_id
         prompt_ids = self._a._render_prompt_for(messages, tools_schema)
         chunks = self._a._render_prompt_chunks_for(messages, tools_schema)
         turn = await call_tinker_sample(
             prompt_ids, session, body, adapter=self._a, session_id=session_id,
             chunks=chunks,
         )
-        return SamplingResult(turn=turn)
+        from anyharness.adapters.types import TinkerUpStreamResponse
+        return TinkerUpStreamResponse(turn=turn)
 
 
 async def _tinker_get_session(

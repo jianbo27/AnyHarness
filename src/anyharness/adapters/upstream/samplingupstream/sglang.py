@@ -24,6 +24,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
 
 if TYPE_CHECKING:
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, SglangUpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +65,9 @@ class SglangUpstream(_DelegatingSamplingUpstream):
     Token-level (real output_ids + logprobs); carries per-turn top-k."""
 
 
-    async def sample(self, messages, tools_schema, body, session, session_id,
-                     *, inbound_auth=None, downstream_format="messages"):
+    async def sample(self, req: "UpStreamRequest") -> SglangUpStreamResponse:
+        messages, tools_schema, body = req.messages, req.tools_schema, req.body
+        session, session_id = req.session, req.session_id
         # sglang >= 0.5.12 exposes /v1/tokenize with messages, so the server can
         # render the chat template itself and we skip the local tokenizer entirely
         # (TITO-safe: the ids come from the server, not from re-encoding text).
@@ -81,7 +83,8 @@ class SglangUpstream(_DelegatingSamplingUpstream):
             image_data=image_data,
         )
         k = self._a.config.sglang.top_logprobs or None
-        return SamplingResult(turn=turn, top_logprobs=_sglang_topk_to_typed(top_k, k or 0))
+        from anyharness.adapters.types import SglangUpStreamResponse
+        return SglangUpStreamResponse(turn=turn, top_logprobs=_sglang_topk_to_typed(top_k, k or 0))
 
 
 async def call_sglang_generate(

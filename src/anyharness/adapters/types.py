@@ -45,11 +45,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from anyharness.trajectory import TurnRecord
+from anyharness.adapters.upstream.samplingupstream.core import SamplingResult
 
 if TYPE_CHECKING:  # avoid a runtime cycle: types <-> upstream
     from aiohttp import web
-
-    from anyharness.adapters.upstream import SamplingResult
 
 __all__ = [
     "DownStreamRequest",
@@ -257,7 +256,12 @@ class MidStreamRequest:
     """Everything the upstream needs for one turn, gathered from the downstream
     translate + the request headers. Replaces the loose ``(translated,
     tools_schema, body, prompt_ids, inbound_auth, downstream_format)`` locals
-    that ``_run_turn`` threaded into ``_call_upstream``."""
+    that ``_run_turn`` threaded into ``_call_upstream``.
+
+    IS-A :class:`UpStreamRequest`: exposes ``messages`` (alias of ``translated``)
+    + ``session``/``session_id`` so it satisfies the UpStreamRequest Protocol and
+    can be handed to ``sample(req)`` whole. ``prompt_ids``/``downstream_format``
+    are extras the Protocol permits (runtime_checkable never forbids extras)."""
 
     translated: list[dict]
     tools_schema: list[dict] | None
@@ -265,6 +269,18 @@ class MidStreamRequest:
     prompt_ids: list[int]
     inbound_auth: dict
     downstream_format: str
+    # Carried on the request so sample(req) has the session budget + id without a
+    # second positional arg. Defaults keep the legacy constructor call sites
+    # (which don't pass these) working until S3 rewires them.
+    session: Any = None
+    session_id: str | None = None
+
+    @property
+    def messages(self) -> list[dict]:
+        """UpStreamRequest Protocol names this ``messages``; we keep ``translated``
+        as the stored field (rename would ripple through _call_upstream/_run_turn),
+        so alias it here."""
+        return self.translated
 
 
 @dataclass
@@ -408,40 +424,51 @@ class CompletionsUpStreamRequest(SamplingUpStreamRequest):
 
 @runtime_checkable
 class UpStreamResponse(Protocol):
-    """The per-backend output shape. Block-level backends (messages/chat/
-    responses) populate ``content_blocks`` and leave ``output_ids`` empty;
-    token-level backends (sglang/mint/completions) populate
-    ``output_ids``/``output_log_probs`` and leave ``content_blocks`` None.
+    """The per-backend output shape. Carries the :class:`TurnRecord` (the source
+    of truth: prompt_ids + output_ids + output_log_probs + finish_reason, with
+    the logprob-length invariant enforced by TurnRecord.__post_init__) plus the
+    block-level extras ``content_blocks``/``top_logprobs``/``usage``.
 
-    Distinct from :class:`MidStreamResponse`: this is the *backend* output
-    contract (ids + logprobs + finish_reason), which the
-    :class:`~anyharness.adapters.upstream.SamplingResult`/``MidStreamResponse``
-    pipeline shape is built from."""
+    This IS the :class:`~anyharness.adapters.upstream.SamplingResult` shape:
+    ``SamplingUpStreamResponse`` subclasses SamplingResult so the response object
+    is usable both as an UpStreamResponse (Protocol) and as the SamplingResult
+    the ``MidStreamResponse.from_result`` pipeline already consumes — no adapter,
+    no field copy. ``output_ids``/``output_log_probs``/``finish_reason`` are
+    read-only views derived off ``turn`` (never duplicated), so a misaligned
+    backend still fails at the TurnRecord boundary, not after."""
 
+    turn: TurnRecord
+    content_blocks: list[dict] | None
+    top_logprobs: list | None
+    usage: dict | None
+    # derived (read-only) off turn:
     output_ids: list[int]
     output_log_probs: list[float]
-    content_blocks: list[dict] | None
-    usage: dict | None
     finish_reason: str
 
 
-class _BaseUpStreamResponse:
-    """Shared carrier for all upstream responses."""
+class _BaseUpStreamResponse(SamplingResult):
+    """Shared carrier for all upstream responses. IS-A SamplingResult (multi-
+    inherit as a base per the design: SamplingResult is reused, not deleted), so
+    ``turn``/``content_blocks``/``top_logprobs``/``usage`` are the inherited
+    dataclass fields and the UpStreamResponse Protocol fields
+    ``output_ids``/``output_log_probs``/``finish_reason`` are read-only
+    ``@property`` views derived off ``turn`` — never duplicated, never out of
+    sync. Constructed with the SamplingResult kwargs (turn=..., content_blocks=...,
+    top_logprobs=..., usage=...); the old output_ids=/output_log_probs= kwargs are
+    rejected (they'd desync from turn)."""
 
-    def __init__(
-        self,
-        *,
-        output_ids: list[int] | None = None,
-        output_log_probs: list[float] | None = None,
-        content_blocks: list[dict] | None = None,
-        usage: dict | None = None,
-        finish_reason: str = "stop",
-    ) -> None:
-        self.output_ids = list(output_ids) if output_ids else []
-        self.output_log_probs = list(output_log_probs) if output_log_probs else []
-        self.content_blocks = content_blocks
-        self.usage = usage
-        self.finish_reason = finish_reason
+    @property
+    def output_ids(self) -> list[int]:
+        return list(self.turn.output_ids)
+
+    @property
+    def output_log_probs(self) -> list[float]:
+        return list(self.turn.output_log_probs)
+
+    @property
+    def finish_reason(self) -> str:
+        return self.turn.finish_reason
 
 
 # --- ServerUpStreamResponse: block-level, no TITO, supports encrypted thinking ---
@@ -449,7 +476,7 @@ class ServerUpStreamResponse(_BaseUpStreamResponse):
     """Base for block-level upstream responses (messages/chat/responses).
 
     ``content_blocks`` populated (text/thinking/tool_use with signature +
-    encrypted_content). ``output_ids`` empty (no TITO). Supports encrypted
+    encrypted_content). ``turn.output_ids`` empty (no TITO). Supports encrypted
     thinking blocks.
     """
 
@@ -475,15 +502,16 @@ class ResponsesUpStreamResponse(ServerUpStreamResponse):
 
 # --- SamplingUpStreamResponse: token-level, TITO + logprobs, no encrypted thinking ---
 class SamplingUpStreamResponse(_BaseUpStreamResponse):
-    """Base for token-level upstream responses (sglang/completions/mint).
+    """Base for token-level upstream responses (sglang/completions/mint/tinker).
 
-    ``output_ids`` + ``output_log_probs`` populated (real TITO from server).
-    ``content_blocks`` None (no structured blocks, no encrypted thinking).
+    ``turn.output_ids`` + ``turn.output_log_probs`` populated (real TITO from
+    server). ``content_blocks`` None (no structured blocks, no encrypted thinking).
     """
 
 
 class SglangUpStreamResponse(SamplingUpStreamResponse):
-    """sglang upstream output: real output_ids + logprobs (+ per-turn top-k)."""
+    """sglang upstream output: real output_ids + logprobs (+ per-turn top-k
+    carried in top_logprobs)."""
 
     mode = "sglang-slash-generate"
 

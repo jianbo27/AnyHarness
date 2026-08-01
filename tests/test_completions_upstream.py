@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from anyharness.adapters.upstream import SamplingUpstream
 from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
+from anyharness.adapters.types import MidStreamRequest  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
 
 ENV = ("UPSTREAM_MODE", "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_API_KEY",
@@ -262,7 +263,9 @@ def test_completions_is_token_level_and_routed(monkeypatch):
         adapter._inbound_auth = {}
         assert isinstance(adapter.upstream, __import__("anyharness.adapters.upstream", fromlist=["SamplingUpstream"]).SamplingUpstream)
         r = asyncio.run(adapter.upstream.sample(
-            [{"role": "user", "content": "hi"}], None, {"max_tokens": 4}, _Session(), "c-sid"))
+            MidStreamRequest(translated=[{"role": "user", "content": "hi"}], tools_schema=None,
+                             body={"max_tokens": 4}, prompt_ids=[], inbound_auth={},
+                             downstream_format="messages", session=_Session(), session_id="c-sid")))
     finally:
         _restore(saved)
     assert r.content_blocks is None, "token-level: no content blocks"
@@ -288,7 +291,9 @@ def test_sample_topk_logprobs_wired_end_to_end(monkeypatch):
         adapter = MetaAdapter(tokenizer=_FakeTok(), sglang_url=None)
         adapter._inbound_auth = {}
         r = asyncio.run(adapter.upstream.sample(
-            [{"role": "user", "content": "hi"}], None, {"max_tokens": 4}, _Session(), "c-sid"))
+            MidStreamRequest(translated=[{"role": "user", "content": "hi"}], tools_schema=None,
+                             body={"max_tokens": 4}, prompt_ids=[], inbound_auth={},
+                             downstream_format="messages", session=_Session(), session_id="c-sid")))
     finally:
         _restore(saved)
 

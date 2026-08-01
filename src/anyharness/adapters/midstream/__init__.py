@@ -307,16 +307,6 @@ class BaseAdapter:
         # inbound auth headers (Authorization / x-api-key) captured per-turn in
         # _run_turn and forwarded to the messages upstream so it can authenticate.
         self._inbound_auth: dict[str, str] = {}
-        # messages-mode only: the structured content blocks from the last upstream
-        # response, so _run_turn can build a manager_message carrying tool_calls /
-        # reasoning_content directly from Anthropic wire (parse_model_output can't
-        # recover tool_use blocks from decoded text — it expects model-gen syntax).
-        self._last_content_blocks: list[dict] = []
-        # sglang-only: per-turn top-k alternative logprobs (from output_top_logprobs)
-        self._last_top_logprobs: list | None = None
-        # message-level upstreams: the upstream's own usage, surfaced onto
-        # SamplingResult.usage so _run_turn reports truthful token counts.
-        self._last_usage: dict | None = None
 
         self.app.router.add_get("/healthz", _health)
         self.app.router.add_get("/v1/models", _health)
@@ -448,9 +438,11 @@ class BaseAdapter:
         instance state) so concurrent requests don't clobber each other across
         the await.
 
-        When ``mid`` (a :class:`~anyharness.adapters.types.MidStreamRequest`) is
-        given it is the single typed carrier for the whole call; the legacy
-        keyword arguments are unpacked from it so callers may pass either form.
+        The upstream ``sample(req)`` takes a single UpStreamRequest carrier;
+        :class:`MidStreamRequest` IS-A UpStreamRequest (``messages`` aliases
+        ``translated``, plus ``session``/``session_id`` carried on it), so it is
+        handed whole. The legacy keyword arguments remain only for callers that
+        build the carrier lazily here (``mid is None`` path).
         """
         if mid is None:
             mid = MidStreamRequest(
@@ -460,11 +452,17 @@ class BaseAdapter:
                 prompt_ids=prompt_ids,
                 inbound_auth=inbound_auth or {},
                 downstream_format=downstream_format,
+                session=session,
+                session_id=session_id,
             )
-        result = await self.upstream.sample(
-            mid.translated, mid.tools_schema, mid.body, session, session_id,
-            inbound_auth=mid.inbound_auth, downstream_format=mid.downstream_format,
-        )
+        else:
+            # Carrier given; ensure session/session_id (not in the legacy ctor
+            # call at _run_turn) are set on it for sample(req).
+            if mid.session is None:
+                mid.session = session
+            if mid.session_id is None:
+                mid.session_id = session_id
+        result = await self.upstream.sample(mid)
         return result
 
     def _anthropic_body_from_hub(
@@ -613,17 +611,18 @@ class BaseAdapter:
                 logger.debug("[%s] sid=%s tokenizer.encode failed; output_ids empty", self.log_prefix, session_id)
                 output_ids = []
 
-        # Stash the upstream's own usage for MessagesUpstream.sample to surface onto
-        # SamplingResult (input_tokens isn't parsed by _parse_messages_json yet, so
-        # only output_tokens is truthful here; input falls back to local render).
-        if usage_out or usage_in:
-            self._last_usage = {"output_tokens": int(usage_out), "input_tokens": int(usage_in) if usage_in else None}
+        # Returned by value (not stashed on self) so MessagesUpstream.sample packs it
+        # into its response — no per-request mutable side-channel. (input_tokens
+        # isn't parsed by _parse_messages_json yet, so only output_tokens is
+        # truthful here; input falls back to local render.)
+        usage = ({"output_tokens": int(usage_out), "input_tokens": int(usage_in) if usage_in else None}
+                 if (usage_out or usage_in) else None)
         return TurnRecord(
             prompt_ids=[],
             output_ids=output_ids,
             finish_reason=finish,
             output_log_probs=[],
-        ), content_blocks
+        ), content_blocks, usage
 
     async def _call_chat_upstream(
         self,
@@ -641,8 +640,9 @@ class BaseAdapter:
         format — already produced by ``_translate_messages``) directly to the
         upstream via aiohttp (no litellm — its request validator rejected
         standard tool_calls on vLLM 0.26). The response is re-shaped to Anthropic
-        content blocks via :func:`chat_response_to_blocks`, stashed on
-        ``self._last_content_blocks`` so ``_run_turn``'s messages-mode reply path
+        content blocks via :func:`chat_response_to_blocks`, returned (by value,
+        not stashed on self) so ``ChatUpstream.sample`` packs them into its
+        ``ChatUpStreamResponse``; ``_run_turn``'s reply path then
         builds the manager_message (with tool_calls / reasoning_content) and
         renders the Anthropic response back to Claude Code. Message-level only
         (no token ids / logprobs); use ``vllm-slash-completions`` /
@@ -712,12 +712,12 @@ class BaseAdapter:
             raise
 
         blocks, stop_reason = chat_response_to_blocks(_AttrView(data))
-        self._last_content_blocks = blocks
-        # Surface the upstream's own usage so SamplingResult.usage reports
-        # truthful prompt/completion token counts instead of len(local render)/0.
+        # Returned by value (not stashed on self) so ChatUpstream.sample packs it
+        # into its response — no per-request mutable side-channel.
+        usage: dict | None = None
         u = data.get("usage")
         if isinstance(u, dict):
-            self._last_usage = {
+            usage = {
                 "input_tokens": u.get("prompt_tokens"),
                 "output_tokens": u.get("completion_tokens"),
             }
@@ -733,7 +733,7 @@ class BaseAdapter:
         }.get(stop_reason, stop_reason or "stop")
         return TurnRecord(
             prompt_ids=[], output_ids=[], finish_reason=finish, output_log_probs=[]
-        )
+        ), blocks, usage
 
     async def _call_responses_upstream(
         self,
@@ -830,10 +830,12 @@ class BaseAdapter:
 
         response = _AttrView(data)
         blocks, stop_reason = responses_output_to_blocks(response)
-        self._last_content_blocks = blocks
+        # Returned by value (not stashed on self) so ResponsesUpstream.sample packs
+        # it into its response — no per-request mutable side-channel.
+        usage: dict | None = None
         u = data.get("usage")
         if isinstance(u, dict):
-            self._last_usage = {
+            usage = {
                 "input_tokens": u.get("input_tokens"),
                 "output_tokens": u.get("output_tokens"),
             }
@@ -867,7 +869,7 @@ class BaseAdapter:
         }.get(stop_reason, stop_reason or "stop")
         return TurnRecord(
             prompt_ids=[], output_ids=output_ids, finish_reason=finish, output_log_probs=output_log_probs
-        )
+        ), blocks, usage
 
     def _recover_text_tool_calls(
         self, blocks: list[dict], tools_schema: list[dict] | None
@@ -1059,10 +1061,6 @@ class BaseAdapter:
             s.response = (
                 self.tokenizer.decode(s.tokens[-rlen:], skip_special_tokens=False) if rlen and s.tokens else ""
             )
-            # attach per-turn top-k logprobs from the last sglang turn (if collected)
-            if self._last_top_logprobs is not None:
-                s.output_top_logprobs = self._last_top_logprobs
-        self._last_top_logprobs = None
         return samples
 
     def _finish_messages_session(
@@ -1211,11 +1209,11 @@ class BaseAdapter:
                 prompt_ids=prompt_ids,
                 inbound_auth=inbound_auth,
                 downstream_format=downstream_format,
+                session=s,
+                session_id=sid,
             )
             result = await self._call_upstream(
                 mid.prompt_ids, s, mid.body, sid,
-                translated=mid.translated, tools_schema=mid.tools_schema,
-                inbound_auth=mid.inbound_auth, downstream_format=mid.downstream_format,
                 mid=mid,
             )
             # --- MidStreamResponse: the upstream outcome the pipeline consumes ----

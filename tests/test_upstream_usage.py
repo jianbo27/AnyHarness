@@ -20,6 +20,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from _fakes import FakeResp, HandlerSession  # noqa: E402
+from anyharness.adapters.upstream import Session  # noqa: E402
+
 CHAT_ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
             "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS", "SLIME_CHAT_TOP_LOGPROBS",
             "SLIME_MESSAGES_UPSTREAM_URL", "ANTHROPIC_API_KEY",
@@ -52,63 +55,6 @@ def _restore(saved):
         (os.environ.pop if v is None else os.environ.__setitem__)(k, v)
 
 
-class _U:
-    def __init__(self, p, c):
-        self.prompt_tokens = p
-        self.completion_tokens = c
-
-
-class _Msg:
-    def __init__(self, content):
-        self.content = content
-        self.role = "assistant"
-        self.tool_calls = None
-        self.reasoning_content = None
-
-    def get(self, k, d=None):
-        return getattr(self, k, d)
-
-
-class _Choice:
-    def __init__(self, content, usage):
-        self.message = _Msg(content)
-        self.finish_reason = "stop"
-        self.logprobs = None
-        self.usage = usage
-
-
-class _Resp:
-    def __init__(self, content, usage):
-        self.choices = [_Choice(content, usage)]
-        self.usage = usage
-
-
-class _S:
-    sampling_defaults = {}
-    max_context_tokens = 0
-
-
-class _FakeResp:
-    def __init__(self, payload):
-        self.status = 200
-        self._p = payload
-    async def __aenter__(self): return self
-    async def __aexit__(self, *e): return False
-    async def json(self, content_type=None): return self._p
-    async def text(self): return str(self._p)
-
-
-class _FakeSession:
-    def __init__(self, payload):
-        self._p = payload
-        self.posts = []
-    async def __aenter__(self): return self
-    async def __aexit__(self, *e): return False
-    def post(self, url, **kw):
-        self.posts.append((url, kw))
-        return _FakeResp(self._p)
-
-
 def _chat_payload(content="ok", usage=None):
     return {
         "choices": [{"message": {"role": "assistant", "content": content},
@@ -122,7 +68,7 @@ def test_chat_upstream_surfaces_usage(monkeypatch):
     from anyharness.adapters import upstream as C
     from anyharness.adapters.types import MidStreamRequest
 
-    session = _FakeSession(_chat_payload("ok", {"prompt_tokens": 19, "completion_tokens": 64}))
+    session = HandlerSession(lambda url, kw: FakeResp(200, _chat_payload("ok", {"prompt_tokens": 19, "completion_tokens": 64})))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env("chat")
     try:
@@ -130,7 +76,7 @@ def test_chat_upstream_surfaces_usage(monkeypatch):
         r = asyncio.run(a.upstream.sample(MidStreamRequest(
             translated=[{"role": "user", "content": "hi"}], tools_schema=None,
             body={"max_tokens": 8}, prompt_ids=[], inbound_auth={},
-            downstream_format="messages", session=_S(), session_id="u")))
+            downstream_format="messages", session=Session(), session_id="u")))
         assert r.usage == {"input_tokens": 19, "output_tokens": 64}
     finally:
         _restore(saved)
@@ -179,7 +125,7 @@ def test_usage_falls_back_when_upstream_omits(monkeypatch):
     from anyharness.adapters import upstream as C
     from anyharness.adapters.types import MidStreamRequest
 
-    session = _FakeSession(_chat_payload("ok", None))  # no usage key
+    session = HandlerSession(lambda url, kw: FakeResp(200, _chat_payload("ok", None)))  # no usage key
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env("chat")
     try:
@@ -187,7 +133,7 @@ def test_usage_falls_back_when_upstream_omits(monkeypatch):
         r = asyncio.run(a.upstream.sample(MidStreamRequest(
             translated=[{"role": "user", "content": "hi"}], tools_schema=None,
             body={"max_tokens": 8}, prompt_ids=[], inbound_auth={},
-            downstream_format="messages", session=_S(), session_id="u")))
+            downstream_format="messages", session=Session(), session_id="u")))
         assert r.usage is None
     finally:
         _restore(saved)

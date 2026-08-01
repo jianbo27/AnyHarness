@@ -9,6 +9,7 @@ import pytest
 
 from anyharness.adapters import MetaAdapter  # noqa: E402
 from anyharness.adapters.upstream import Session  # noqa: E402
+from _fakes import FakeResp, HandlerSession  # noqa: E402
 
 SAVED = ("UPSTREAM_MODE", "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_MODEL",
          "SLIME_RESPONSES_API_KEY")
@@ -26,32 +27,12 @@ def _restore(saved):
         (os.environ.pop if v is None else os.environ.__setitem__)(k, v)
 
 
-class _FakeResp:
-    def __init__(self, payload):
-        self.status = 200
-        self._p = payload
-    async def __aenter__(self): return self
-    async def __aexit__(self, *e): return False
-    async def json(self, content_type=None): return self._p
-
-
-class _FakeSession:
-    def __init__(self, payload):
-        self._p = payload
-        self.posts = []
-    async def __aenter__(self): return self
-    async def __aexit__(self, *e): return False
-    def post(self, url, **kw):
-        self.posts.append((url, kw))
-        return _FakeResp(self._p)
-
-
 def test_responses_flattens_nested_tools(monkeypatch):
     """nested {type,function:{...}} -> flat {type,name,description,parameters}."""
     from anyharness.adapters import midstream as C
     # minimal valid responses payload so parsing doesn't crash
     resp = {"id": "r1", "status": "completed", "output": []}
-    session = _FakeSession(resp)
+    session = HandlerSession(lambda url, kw: FakeResp(200, resp))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:

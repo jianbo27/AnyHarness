@@ -17,6 +17,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from anyharness.adapters import upstream as C  # noqa: E402
+from anyharness.adapters.upstream import Session  # noqa: E402
+from _fakes import FakeResp, HandlerSession  # noqa: E402
+
 ENV = ("UPSTREAM_MODE", "SLIME_SGLANG_URL", "SLIME_SESSION_ID", "MODEL_PATH", "SLIME_TOP_LOGPROBS")
 
 
@@ -32,54 +36,18 @@ def _restore(saved):
         (os.environ.pop if v is None else os.environ.__setitem__)(k, v)
 
 
-class _FakeResp:
-    def __init__(self, status, payload):
-        self.status = status
-        self._p = payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *e):
-        return False
-
-    async def json(self, content_type=None):
-        return self._p
-
-    async def text(self):
-        return str(self._p)
-
-
-class _FakeSession:
-    def __init__(self, handler):
-        self._h = handler
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *e):
-        return False
-
-    def post(self, url, **kw):
-        return self._h(url, kw)
-
-
 def _run(monkeypatch, tok, fake_session, **kw):
     from anyharness.adapters import MetaAdapter
     from anyharness.adapters.types import MidStreamRequest
-    monkeypatch.setattr("anyharness.adapters.upstream.aiohttp.ClientSession", lambda *a, **k: fake_session)
+    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake_session)
     saved = _env(**kw)
     try:
         a = MetaAdapter(tokenizer=tok, sglang_url="http://sglang.invalid:30000")
 
-        class S:
-            sampling_defaults = {}
-            max_context_tokens = 32768
-
         return asyncio.run(a.upstream.sample(
             MidStreamRequest(translated=[{"role": "user", "content": "Say OK"}], tools_schema=None,
                              body={"max_tokens": 8, "temperature": 0.0}, prompt_ids=[], inbound_auth={},
-                             downstream_format="messages", session=S(), session_id="srv-tok")))
+                             downstream_format="messages", session=Session(max_context_tokens=32768), session_id="srv-tok")))
     finally:
         _restore(saved)
 
@@ -92,14 +60,14 @@ def test_server_tokenize_used_when_no_local_tokenizer(monkeypatch):
         if "/v1/tokenize" in url or "/tokenize" in url:
             seen["tok_url"] = url
             seen["tok_payload"] = kw.get("json")
-            return _FakeResp(200, {"input_ids": [1, 2, 3, 4]})
+            return FakeResp(200, {"input_ids": [1, 2, 3, 4]})
         if "/generate" in url:
             seen["gen_input_ids"] = kw.get("json", {}).get("input_ids")
-            return _FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.1, 5], [-0.2, 6]],
+            return FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.1, 5], [-0.2, 6]],
                                                  "finish_reason": {"type": "stop"}}})
-        return _FakeResp(404, {})
+        return FakeResp(404, {})
 
-    r = _run(monkeypatch, None, _FakeSession(handler))
+    r = _run(monkeypatch, None, HandlerSession(handler))
     assert seen["tok_payload"]["messages"] == [{"role": "user", "content": "Say OK"}]
     assert seen["tok_payload"]["add_generation_prompt"] is True
     # the generated ids flow straight from /generate, server-tokenize ids only feed it
@@ -117,13 +85,13 @@ def test_falls_back_to_local_tokenizer_when_server_unavailable(monkeypatch):
 
     def handler(url, kw):
         if "/tokenize" in url:
-            return _FakeResp(500, {"detail": "down"})
+            return FakeResp(500, {"detail": "down"})
         if "/generate" in url:
             assert kw["json"]["input_ids"] == [99, 100]  # local render used
-            return _FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.3, 7]], "finish_reason": {"type": "stop"}}})
-        return _FakeResp(404, {})
+            return FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.3, 7]], "finish_reason": {"type": "stop"}}})
+        return FakeResp(404, {})
 
-    r = _run(monkeypatch, FakeTok(), _FakeSession(handler))
+    r = _run(monkeypatch, FakeTok(), HandlerSession(handler))
     assert r.turn.output_ids == [7]
     assert r.turn.output_log_probs == pytest.approx([-0.3])
 
@@ -133,14 +101,14 @@ def test_falls_back_to_empty_when_no_server_and_no_tokenizer(monkeypatch):
 
     def handler(url, kw):
         if "/tokenize" in url:
-            return _FakeResp(500, {})
+            return FakeResp(500, {})
         if "/generate" in url:
             # empty prompt ids from the local-render fallback (no tokenizer)
             assert kw["json"]["input_ids"] == []
-            return _FakeResp(200, {"meta_info": {"output_token_logprobs": [], "finish_reason": {"type": "stop"}}})
-        return _FakeResp(404, {})
+            return FakeResp(200, {"meta_info": {"output_token_logprobs": [], "finish_reason": {"type": "stop"}}})
+        return FakeResp(404, {})
 
-    r = _run(monkeypatch, None, _FakeSession(handler))
+    r = _run(monkeypatch, None, HandlerSession(handler))
     assert r.turn.output_ids == []
     assert r.turn.output_log_probs == []
 
@@ -152,27 +120,23 @@ def test_tools_forwarded_to_server_tokenize(monkeypatch):
     def handler(url, kw):
         if "/tokenize" in url:
             seen["tools"] = kw.get("json", {}).get("tools")
-            return _FakeResp(200, {"input_ids": [1]})
+            return FakeResp(200, {"input_ids": [1]})
         if "/generate" in url:
-            return _FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.1, 2]], "finish_reason": {"type": "stop"}}})
-        return _FakeResp(404, {})
+            return FakeResp(200, {"meta_info": {"output_token_logprobs": [[-0.1, 2]], "finish_reason": {"type": "stop"}}})
+        return FakeResp(404, {})
 
     from anyharness.adapters import MetaAdapter
     from anyharness.adapters.types import MidStreamRequest
-    monkeypatch.setattr("anyharness.adapters.upstream.aiohttp.ClientSession", lambda *a, **k: _FakeSession(handler))
+    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: HandlerSession(handler))
     saved = _env()
     try:
         a = MetaAdapter(tokenizer=None, sglang_url="http://x")
-
-        class S:
-            sampling_defaults = {}
-            max_context_tokens = 0
 
         asyncio.run(a.upstream.sample(MidStreamRequest(
             translated=[{"role": "user", "content": "go"}],
             tools_schema=[{"type": "function", "function": {"name": "f", "parameters": {}}}],
             body={"max_tokens": 8}, prompt_ids=[], inbound_auth={},
-            downstream_format="messages", session=S(), session_id="t")))
+            downstream_format="messages", session=Session(), session_id="t")))
     finally:
         _restore(saved)
     assert seen["tools"] == [{"type": "function", "function": {"name": "f", "parameters": {}}}]

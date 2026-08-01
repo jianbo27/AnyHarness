@@ -34,6 +34,8 @@ os.environ.setdefault("UPSTREAM_MODE", "sglang-slash-generate")
 
 from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
+from anyharness.adapters.upstream import Session  # noqa: E402
+from _fakes import FakeResp, ScriptedSession  # noqa: E402
 
 LIVE_TOKENS = [1311, 2331, 85103, 1046, 47427, 1010, 1293, 1603]
 LIVE_LOGPROBS = [-2.26, -4.08, -8.85, -1.2, -0.5, -3.1, -2.7, -1.9]
@@ -42,11 +44,6 @@ TINKER_ENV = ("UPSTREAM_MODE", "TINKER_BASE_URL", "TINKER_API_KEY",
               "TINKER_BASE_MODEL", "TINKER_MODEL_ID", "TINKER_LOGPROBS",
               "TINKER_TOPK_PROMPT_LOGPROBS", "TINKER_FUTURE_TIMEOUT",
               "MODEL_PATH", "PROMPT")
-
-
-class _Session:
-    sampling_defaults: dict = {}
-    max_context_tokens = 0
 
 
 def _install_env(**extra) -> dict:
@@ -69,52 +66,14 @@ def _restore_env(saved: dict) -> None:
             os.environ[k] = v
 
 
-class _FakePost:
-    def __init__(self, status: int, payload: dict) -> None:
-        self.status, self._payload = status, payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def json(self, content_type=None):
-        return self._payload
-
-    async def text(self):
-        return str(self._payload)
-
-
-class _FakeSession:
-    """Replays scripted replies per endpoint; records url + body + headers."""
-
-    def __init__(self, script: dict) -> None:
-        self.script = script
-        self.calls: list[tuple[str, dict, dict]] = []  # url, body, headers
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def post(self, url, json=None, headers=None):
-        self.calls.append((url, json or {}, headers or {}))
-        for suffix, (status, payload) in self.script.items():
-            if url.endswith(suffix):
-                return _FakePost(status, payload)
-        return _FakePost(404, {"detail": f"no script for {url}"})
-
-
 def _run_tinker(monkeypatch, script, *, body=None, session=None,
                 prompt_ids=(1, 2, 3, 4), adapter=None):
-    fake = _FakeSession(script)
+    fake = ScriptedSession(script)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     if adapter is None:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     turn = asyncio.run(C.call_tinker_sample(
-        list(prompt_ids), session or _Session(), body or {"max_tokens": 8},
+        list(prompt_ids), session or Session(), body or {"max_tokens": 8},
         adapter=adapter, session_id="tk-sid",
     ))
     return turn, fake

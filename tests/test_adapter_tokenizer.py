@@ -1,0 +1,93 @@
+"""Self-checks for AdapterTokenizer: centralized render/encode/decode + vision detection.
+
+Locks that the wrapper centralizes the scattered tokenizer operations
+(apply_chat_template / encode / decode / convert_tokens_to_ids / name_or_path)
+and that __getattr__ forwards raw-tokenizer attrs so existing callers are
+unchanged.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+
+@pytest.fixture
+def atok():
+    pytest.importorskip("transformers")
+    from transformers import AutoTokenizer
+    from anyharness.adapters.midstream import AdapterTokenizer
+    return AdapterTokenizer(AutoTokenizer.from_pretrained("Qwen/Qwen3.5-4B"))
+
+
+def test_attr_forwarding(atok):
+    """Unknown attrs forward to the raw tokenizer (unk_token_id, name_or_path)."""
+    assert atok.unk_token_id == atok.raw.unk_token_id
+    assert atok.name_or_path == atok.raw.name_or_path
+    assert atok.convert_tokens_to_ids("hello") == atok.raw.convert_tokens_to_ids("hello")
+
+
+def test_vision_capable(atok):
+    """Qwen3.5-4B is a VL model: vision placeholders resolve + is_vision_capable."""
+    start, pad, end = atok.vision_placeholder_ids
+    assert start is not None and pad is not None
+    assert end is not None  # Qwen3-VL has <|vision_end|>
+    assert atok.is_vision_capable is True
+
+
+def test_encode_decode_round_trip(atok):
+    ids = atok.encode("hello world", add_special_tokens=False)
+    assert isinstance(ids, list) and all(isinstance(i, int) for i in ids)
+    assert atok.decode(ids, skip_special_tokens=False) == "hello world"
+
+
+def test_render_prompt_ids_matches_module(atok):
+    """AdapterTokenizer.render_prompt_ids == the module-level _render_token_ids."""
+    from anyharness.adapters.midstream import _render_token_ids
+    msgs = [{"role": "user", "content": "hi there"}]
+    a = atok.render_prompt_ids(msgs, tools=None, add_generation_prompt=True)
+    b = _render_token_ids(msgs, atok.raw, tools=None, add_generation_prompt=True)
+    assert a == b
+
+
+def test_render_prompt_chunks_delegates(atok):
+    """render_prompt_chunks == module _render_prompt_chunks (same split)."""
+    from anyharness.adapters.midstream import _render_prompt_chunks
+    msgs = [{"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}},
+        {"type": "text", "text": "ok"}]}]
+    a = atok.render_prompt_chunks(msgs, tools=None, add_generation_prompt=True)
+    b = _render_prompt_chunks(msgs, atok.raw, tools=None, add_generation_prompt=True)
+    assert a == b
+    assert [c["type"] for c in a] == ["encoded_text", "image_asset_pointer", "encoded_text"]
+
+
+def test_no_vision_placeholder_falls_back_to_single_chunk():
+    """A tokenizer with no vision placeholders: render_prompt_chunks degrades to
+    one encoded_text chunk (image dropped) rather than crashing."""
+    from anyharness.adapters.midstream import AdapterTokenizer
+
+    class _FakeTok:
+        unk_token_id = 0
+        name_or_path = "fake"
+
+        def convert_tokens_to_ids(self, name):
+            return 0  # unknown -> unk -> "not found"
+
+        def apply_chat_template(self, msgs, **kw):
+            return {"input_ids": [1, 2, 3]}
+
+    atok = AdapterTokenizer(_FakeTok())
+    assert atok.is_vision_capable is False
+    chunks = atok.render_prompt_chunks(
+        [{"role": "user", "content": [
+            {"type": "text", "text": "x"},
+            {"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}}]}],
+        tools=None, add_generation_prompt=True)
+    assert len(chunks) == 1
+    assert chunks[0]["type"] == "encoded_text"

@@ -57,6 +57,7 @@ from anyharness.adapters.upstream import (
     call_tinker_sample,
 )
 from anyharness.adapters.downstream import _health
+from anyharness.adapters.midstream.multimodal import MultimodalProcessor
 
 if TYPE_CHECKING:  # type: ignore[fixed]
     pass
@@ -114,6 +115,10 @@ class AdapterTokenizer:
         self._tok = tokenizer
         # cache the placeholder-token family this template actually has (lazy)
         self._vision_ids: tuple[int | None, int | None, int | None] | None = None
+        # pixel work (image sizing + JPEG re-encode + per-backend image fields)
+        # split out of here; see midstream.multimodal.MultimodalProcessor.
+        from anyharness.adapters.midstream.multimodal import MultimodalProcessor
+        self._mm = MultimodalProcessor(self)
 
     # -- pass-through for raw tokenizer attrs (unk_token_id, name_or_path, ...) --
 
@@ -267,200 +272,43 @@ class AdapterTokenizer:
             )
 
     # -- multimodal image chunk construction (JPEG + expected_tokens) --
-
-    _image_cfg: tuple | None = None  # cached (patch_size, merge_size, min_px, max_px)
-    _image_processor = None  # lazily loaded AutoImageProcessor (needs torchvision)
+    # All pixel work (image-processor loading, expected_tokens sizing, the PNG->JPEG
+    # re-encode, and the per-backend image extraction shapes) lives on the
+    # MultimodalProcessor split out into midstream/multimodal.py. These are thin
+    # delegates so the existing ``adapter.tokenizer.image_data_uris(...)`` callers
+    # and the test surface are unchanged; the JPEG re-encode is now written once.
 
     @property
     def image_processor(self):
-        """The HF AutoImageProcessor for this VL model (lazy; None when no
-        vision_config or torchvision unavailable). Preferred path for
-        expected_tokens (handles non-Qwen-VL models whose smart_resize differs);
-        falls back to the pure-Python formula when torchvision is absent."""
-        if self._image_processor is not None or not self.is_vision_capable:
-            return self._image_processor
-        name = self.name_or_path.split(":", 1)[0]
-        try:
-            from transformers.models.auto.image_processing_auto import AutoImageProcessor
-            self._image_processor = AutoImageProcessor.from_pretrained(name)
-        except Exception:
-            self._image_processor = None
-        return self._image_processor
+        """The HF AutoImageProcessor (lazy; None when not VL or no torchvision)."""
+        return self._mm.image_processor
 
     @property
     def image_config(self) -> tuple | None:
-        """(patch_size, merge_size, min_pixels, max_pixels) for the served VL model,
-        lazily read from the model's ``preprocessor_config.json`` (the same file HF's
-        AutoImageProcessor reads). Cached. None when the model isn't a VL model.
-
-        Used to compute ``expected_tokens`` via the smart_resize formula without
-        needing torchvision/AutoImageProcessor (which AnyHarness sandboxes often
-        lack). The formula is Qwen3-VL's (inherited from Qwen2-VL's
-        ``get_number_of_image_patches`` -> ``smart_resize``):
-
-            factor = patch_size * merge_size
-            resized_h, resized_w = smart_resize(h, w, factor, min_px, max_px)
-            patches = (resized_h // patch_size) * (resized_w // patch_size)
-            expected_tokens = patches // merge_size**2
-        """
-        if self._image_cfg is not None or not self.is_vision_capable:
-            return self._image_cfg
-        name = self.name_or_path.split(":", 1)[0]
-        try:
-            import json
-            from huggingface_hub import hf_hub_download
-            p = hf_hub_download(name, "preprocessor_config.json")
-            cfg = json.load(open(p))
-            size = cfg.get("size") or {}
-            min_px = size.get("shortest_edge", 65536)
-            max_px = size.get("longest_edge", 16777216)
-            patch = cfg.get("patch_size", 16)
-            merge = cfg.get("merge_size", 2)
-            self._image_cfg = (patch, merge, min_px, max_px)
-        except Exception:
-            self._image_cfg = None
-        return self._image_cfg
+        """(patch_size, merge_size, min_pixels, max_pixels) read from the model's
+        preprocessor_config.json. See :class:`MultimodalProcessor`."""
+        return self._mm.image_config
 
     def _expected_image_tokens(self, data: bytes) -> int | None:
-        """Compute the image's expected_tokens. Prefers the HF AutoImageProcessor
-        (handles any VL model's smart_resize variant) when torchvision is available;
-        falls back to the pure-Python smart_resize formula (Qwen-VL family, no
-        torchvision dependency) otherwise. Returns None when neither is available."""
-        # preferred: official image processor (torchvision path)
-        proc = self.image_processor
-        if proc is not None and hasattr(proc, "get_number_of_image_patches"):
-            try:
-                from PIL import Image
-                import io
-                pil = Image.open(io.BytesIO(data))
-                if pil.mode in ("RGBA", "LA", "P"):
-                    pil = pil.convert("RGB")
-                w, h = pil.size
-                merge = getattr(proc, "merge_size", 2) or 2
-                patches = proc.get_number_of_image_patches(h, w, images_kwargs={})
-                return patches // (merge ** 2)
-            except Exception:
-                pass  # fall through to the formula
-        cfg = self.image_config
-        if cfg is None:
-            return None
-        patch, merge, min_px, max_px = cfg
-        try:
-            from PIL import Image
-            import io, math
-            pil = Image.open(io.BytesIO(data))
-            w, h = pil.size
-            factor = patch * merge
-            # smart_resize: align dims to factor, clamp pixel count to [min,max]
-            h_bar = round(h / factor) * factor
-            w_bar = round(w / factor) * factor
-            if h_bar * w_bar > max_px:
-                beta = math.sqrt((h * w) / max_px)
-                h_bar = max(factor, math.floor(h / beta / factor) * factor)
-                w_bar = max(factor, math.floor(w / beta / factor) * factor)
-            elif h_bar * w_bar < min_px:
-                beta = math.sqrt(min_px / (h * w))
-                h_bar = math.ceil(h * beta / factor) * factor
-                w_bar = math.ceil(w * beta / factor) * factor
-            grid_h = h_bar // patch
-            grid_w = w_bar // patch
-            patches = grid_h * grid_w
-            return patches // (merge ** 2)
-        except Exception:
-            return None
+        """Image token count the served vision encoder expects. See
+        :meth:`MultimodalProcessor.expected_tokens`."""
+        return self._mm.expected_tokens(data)
 
     def _append_media_chunk(self, chunks: list[dict], mb) -> None:
-        """Append the image chunk for a MediaBlock, cookbook-aligned:
-
-        base64/data-uri source -> JPEG-encoded bytes (PNG/RGBA/LA/P converted to
-        RGB JPEG, the format Qwen3-VL et al. expect) + expected_tokens from the
-        image processor. url source -> image_asset_pointer (backend fetches).
-        Non-image media falls back to an image chunk carrying its bytes."""
-        import io as _io
-        st = getattr(mb, "source_type", "")
-        mt = getattr(mb, "media_type", "") or ""
-        fmt = "jpeg" if ("jpeg" in mt or "jpg" in mt or not mt) else "png"
-        if st in ("base64", "data_uri") and getattr(mb, "data", ""):
-            import base64
-            # mb.data is the base64 payload (a str); decode to raw image bytes.
-            try:
-                raw = base64.b64decode(mb.data)
-            except Exception:
-                raw = mb.data if isinstance(mb.data, bytes) else mb.data.encode("latin-1", "replace")
-            # re-encode as JPEG (cookbook: JPEG, RGB-converted) so the backend's
-            # vision encoder gets a consistent format + we can size the PIL image.
-            try:
-                from PIL import Image
-                pil = Image.open(_io.BytesIO(raw))
-                if pil.mode in ("RGBA", "LA", "P"):
-                    pil = pil.convert("RGB")
-                buf = _io.BytesIO()
-                pil.save(buf, format="JPEG")
-                jpeg = buf.getvalue()
-                fmt = "jpeg"
-            except Exception:
-                jpeg = raw if isinstance(raw, bytes) else b""
-            data_b64 = base64.b64encode(jpeg).decode()
-            et = self._expected_image_tokens(jpeg) if jpeg else None
-            from anyharness.adapters.upstream import ImageChunk
-            chunks.append(ImageChunk.from_bytes(data_b64, fmt=fmt, expected_tokens=et))
-        elif st == "url" and getattr(mb, "url", ""):
-            from anyharness.adapters.upstream import ImageAssetPointerChunk
-            chunks.append(ImageAssetPointerChunk.from_url(mb.url, fmt=fmt))
-        else:
-            pass
+        """Append the image chunk for a MediaBlock (JPEG + expected_tokens)."""
+        self._mm.append_media_chunk(chunks, mb)
 
     def image_items(self, messages: list[dict], *, data_uri: bool) -> list[str] | None:
-        """Extract images in content order for a backend's multimodal field.
-
-        ``data_uri=True`` (sglang) -> each base64 image is re-encoded as JPEG and
-        wrapped as a ``data:<mime>;base64,...`` URI (sglang misreads raw base64 as a
-        file path); URL images pass through unchanged.
-        ``data_uri=False`` (vLLM) -> each base64 image is re-encoded as JPEG and
-        emitted as raw base64 (vLLM decodes the base64 payload directly); URL images
-        pass through unchanged.
-
-        Returns None when there are no image blocks (caller omits the field).
-        """
-        from anyharness.adapters._common import block_from_dict
-        out: list[str] = []
-        for m in messages:
-            if not isinstance(m, dict):
-                continue
-            c = m.get("content")
-            if not isinstance(c, list):
-                continue
-            for b in c:
-                if not (isinstance(b, dict) and b.get("type") in (
-                        "image", "image_url", "input_image")):
-                    continue
-                mb = block_from_dict(b)
-                st = getattr(mb, "source_type", "")
-                if st in ("base64", "data_uri"):
-                    import io as _io, base64 as _b64
-                    try:
-                        from PIL import Image
-                        raw = _b64.b64decode(mb.data) if isinstance(mb.data, str) else mb.data
-                        pil = Image.open(_io.BytesIO(raw))
-                        if pil.mode in ("RGBA", "LA", "P"):
-                            pil = pil.convert("RGB")
-                        buf = _io.BytesIO(); pil.save(buf, format="JPEG")
-                        b64 = _b64.b64encode(buf.getvalue()).decode()
-                        out.append(f"data:{mb.media_type or 'image/jpeg'};base64,{b64}" if data_uri else b64)
-                    except Exception:
-                        if mb.data:
-                            out.append(f"data:{mb.media_type or 'image/jpeg'};base64,{mb.data}" if data_uri else mb.data)
-                elif st == "url":
-                    out.append(mb.url)
-        return out or None
+        """Extract images in content order for a backend's multimodal field."""
+        return self._mm.image_items(messages, data_uri=data_uri)
 
     def image_data_uris(self, messages: list[dict]) -> list[str] | None:
         """sglang's image_data: JPEG data-URIs (``data:<mime>;base64,...``)."""
-        return self.image_items(messages, data_uri=True)
+        return self._mm.image_items(messages, data_uri=True)
 
     def image_base64_list(self, messages: list[dict]) -> list[str] | None:
         """vLLM's multi_modal_data.image: raw base64 JPEG strings (no data: prefix)."""
-        return self.image_items(messages, data_uri=False)
+        return self._mm.image_items(messages, data_uri=False)
 
     @staticmethod
     def _normalize_tool_call_args(messages: list[dict]) -> list[dict]:

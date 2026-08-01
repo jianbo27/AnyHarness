@@ -35,7 +35,7 @@ from anyharness.adapters.chat import (
     _translate_chat,
     chat_response_to_blocks,
 )
-from anyharness.adapters.midstream import BaseAdapter
+from anyharness.adapters.midstream import BaseAdapter, MultimodalProcessor
 from anyharness.adapters.downstream import (
     DownstreamFormat,
     MessagesDownstream,

@@ -16,7 +16,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from anyharness.adapters import upstream as C  # noqa: E402
+from anyharness.adapters.upstream import Session  # noqa: E402
 from anyharness.adapters.types import MidStreamRequest  # noqa: E402
+from _fakes import FakeResp, HandlerSession  # noqa: E402
 
 ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
        "SLIME_CHAT_MODEL", "SLIME_CHAT_ARGS_AS_DICT", "SLIME_SESSION_ID")
@@ -34,45 +37,6 @@ def _restore(saved):
         (os.environ.pop if v is None else os.environ.__setitem__)(k, v)
 
 
-class _S:
-    sampling_defaults = {}
-    max_context_tokens = 0
-
-
-class _FakeResp:
-    def __init__(self, status, payload):
-        self.status = status
-        self._p = payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *e):
-        return False
-
-    async def json(self, content_type=None):
-        return self._p
-
-    async def text(self):
-        return str(self._p)
-
-
-class _FakeSession:
-    def __init__(self, handler):
-        self._h = handler
-        self.posts = []
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *e):
-        return False
-
-    def post(self, url, **kw):
-        self.posts.append((url, kw))
-        return self._h(url, kw)
-
-
 def _chat_resp(content="hi", tool_calls=None, finish="stop"):
     msg = {"role": "assistant", "content": content}
     if tool_calls:
@@ -84,8 +48,8 @@ def _chat_resp(content="hi", tool_calls=None, finish="stop"):
 
 
 def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3)):
-    session = _FakeSession(handler)
-    monkeypatch.setattr(__import__("anyharness.adapters.upstream", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
+    session = HandlerSession(handler)
+    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:
         from anyharness.adapters import MetaAdapter
@@ -94,14 +58,14 @@ def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3)):
         r = asyncio.run(a.upstream.sample(
             MidStreamRequest(translated=[{"role": "user", "content": "hi"}], tools_schema=None,
                              body=body or {"max_tokens": 8}, prompt_ids=[], inbound_auth={},
-                             downstream_format="messages", session=_S(), session_id="b")))
+                             downstream_format="messages", session=Session(), session_id="b")))
         return r, session
     finally:
         _restore(saved)
 
 
 def test_tool_free_turn_native_http(monkeypatch):
-    r, session = _run(monkeypatch, lambda url, kw: _FakeResp(200, _chat_resp("hi")))
+    r, session = _run(monkeypatch, lambda url, kw: FakeResp(200, _chat_resp("hi")))
     assert len(session.posts) == 1
     assert session.posts[0][0].endswith("/chat/completions")
     payload = session.posts[0][1]["json"]
@@ -121,8 +85,8 @@ def test_tool_call_replay_native_http(monkeypatch):
             {"id": "c1", "type": "function", "function": {"name": "read", "arguments": {"path": "x"}}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "X"},
     ]
-    session = _FakeSession(lambda url, kw: _FakeResp(200, _chat_resp("done", tool_calls=tc, finish="tool_calls")))
-    monkeypatch.setattr(__import__("anyharness.adapters.upstream", fromlist=["aiohttp"]).aiohttp, "ClientSession", lambda *a, **k: session)
+    session = HandlerSession(lambda url, kw: FakeResp(200, _chat_resp("done", tool_calls=tc, finish="tool_calls")))
+    monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env()
     try:
         from anyharness.adapters import MetaAdapter
@@ -130,7 +94,7 @@ def test_tool_call_replay_native_http(monkeypatch):
         a._inbound_auth = {}
         r = asyncio.run(a.upstream.sample(MidStreamRequest(
             translated=msgs, tools_schema=None, body={"max_tokens": 8}, prompt_ids=[],
-            inbound_auth={}, downstream_format="messages", session=_S(), session_id="b")))
+            inbound_auth={}, downstream_format="messages", session=Session(), session_id="b")))
         assert len(session.posts) == 1
         assert r.turn.output_ids == []
         assert r.turn.output_log_probs == []
@@ -140,4 +104,4 @@ def test_tool_call_replay_native_http(monkeypatch):
 
 def test_chat_upstream_error_raises(monkeypatch):
     with pytest.raises(RuntimeError, match="chat upstream 503"):
-        _run(monkeypatch, lambda url, kw: _FakeResp(503, {"error": "down"}))
+        _run(monkeypatch, lambda url, kw: FakeResp(503, {"error": "down"}))

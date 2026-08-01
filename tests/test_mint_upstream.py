@@ -34,6 +34,8 @@ os.environ.setdefault("UPSTREAM_MODE", "sglang-slash-generate")
 
 from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
+from anyharness.adapters.upstream import Session  # noqa: E402
+from _fakes import FakeResp, ScriptedSession  # noqa: E402
 
 # one real capture: 16 sampled tokens with 16 matching logprobs
 LIVE_TOKENS = [198, 71093, 12305, 198, 2, 257, 653, 257, 653, 257, 653, 257, 653, 257, 653, 257]
@@ -43,11 +45,6 @@ LIVE_LOGPROBS = [-1.9855, -3.0521, -1.1766, -0.0031, -2.1309, -3.0902, -2.7960, 
 MINT_ENV = ("UPSTREAM_MODE", "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL",
             "MINT_MODEL_ID", "MINT_PROMPT_LOGPROBS", "MINT_TOPK_PROMPT_LOGPROBS",
             "MINT_LOGPROBS", "MODEL_PATH", "PROMPT")
-
-
-class _Session:
-    sampling_defaults: dict = {}
-    max_context_tokens = 0
 
 
 def _install_env(**extra) -> dict:
@@ -66,64 +63,14 @@ def _restore_env(saved: dict) -> None:
             os.environ[k] = v
 
 
-class _FakePost:
-    def __init__(self, status: int, payload: dict) -> None:
-        self.status, self._payload = status, payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def json(self, content_type=None):
-        return self._payload
-
-    async def text(self):
-        return str(self._payload)
-
-
-class _FakeSession:
-    """Replays scripted replies per endpoint; records url + body + headers.
-
-    A script value may be a single (status, payload) tuple, a callable taking
-    the call count, or a list of such tuples replayed in order (stateful)."""
-
-    def __init__(self, script: dict) -> None:
-        self.script = script
-        self.calls: list[tuple[str, dict, dict]] = []
-        self._counts: dict[str, int] = {}
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def post(self, url, json=None, headers=None):
-        self.calls.append((url, json or {}, headers or {}))
-        for suffix, val in self.script.items():
-            if url.endswith(suffix):
-                n = self._counts.get(suffix, 0)
-                self._counts[suffix] = n + 1
-                if isinstance(val, list):
-                    status, payload = val[min(n, len(val) - 1)]
-                elif callable(val):
-                    status, payload = val(n)
-                else:
-                    status, payload = val
-                return _FakePost(status, payload)
-        raise AssertionError(f"unexpected POST {url}")
-
-
 def _run_mint(monkeypatch, script, *, body=None, session=None,
               prompt_ids=(1, 2, 3, 4), adapter=None):
-    fake = _FakeSession(script)
+    fake = ScriptedSession(script, strict=True)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     if adapter is None:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     turn, top_k = asyncio.run(C.call_mint_sample(
-        list(prompt_ids), session or _Session(), body or {"max_tokens": 16},
+        list(prompt_ids), session or Session(), body or {"max_tokens": 16},
         adapter=adapter, session_id="tk-sid",
     ))
     return turn, top_k, fake
@@ -293,16 +240,13 @@ def test_mint_asample_error_raises(monkeypatch):
 
 def test_mint_context_cap_short_circuits(monkeypatch):
     """A prompt past max_context_tokens returns length without calling upstream."""
-    class _Capped(_Session):
-        max_context_tokens = 4
-
     saved = _install_env()
-    fake = _FakeSession({})
+    fake = ScriptedSession({}, strict=True)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: fake)
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         turn, top_k = asyncio.run(C.call_mint_sample(
-            [1, 2, 3, 4, 5], _Capped(), {"max_tokens": 16}, adapter=adapter, session_id="tk-sid",
+            [1, 2, 3, 4, 5], Session(max_context_tokens=4), {"max_tokens": 16}, adapter=adapter, session_id="tk-sid",
         ))
     finally:
         _restore_env(saved)

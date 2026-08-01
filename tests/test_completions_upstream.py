@@ -24,11 +24,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters.upstream import SamplingUpstream
+from anyharness.adapters.upstream import SamplingUpstream, Session
 from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters import MetaAdapter  # noqa: E402
 from anyharness.adapters.types import MidStreamRequest  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
+from _fakes import FakeResp, HandlerSession  # noqa: E402
 
 ENV = ("UPSTREAM_MODE", "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_API_KEY",
        "SLIME_COMPLETIONS_MODEL", "SLIME_COMPLETIONS_LOGPROBS",
@@ -55,45 +56,6 @@ def _restore(saved: dict) -> None:
             os.environ[k] = v
 
 
-class _Session:
-    sampling_defaults: dict = {}
-    max_context_tokens = 0
-
-
-class _FakeResp:
-    def __init__(self, status, payload):
-        self.status = status
-        self._p = payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *e):
-        return False
-
-    async def json(self, content_type=None):
-        return self._p
-
-    async def text(self):
-        return str(self._p)
-
-
-class _FakeSession:
-    def __init__(self, handler):
-        self._h = handler
-        self.posts: list[tuple[str, dict]] = []
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *e):
-        return False
-
-    def post(self, url, **kw):
-        self.posts.append((url, kw))
-        return self._h(url, kw)
-
-
 def _vllm_completion(ids, logprobs=None, finish="stop", topk=None):
     """Build a vLLM /v1/completions response body."""
     choice = {
@@ -110,14 +72,14 @@ def _vllm_completion(ids, logprobs=None, finish="stop", topk=None):
 
 
 def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3), env=None):
-    session = _FakeSession(handler)
+    session = HandlerSession(handler)
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env(**(env or {}))
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, top_raw = asyncio.run(C.call_completions(
-            list(prompt_ids), _Session(), body or {"max_tokens": 4},
+            list(prompt_ids), Session(), body or {"max_tokens": 4},
             adapter=adapter, session_id="c-sid",
         ))
         return turn, top_raw, session
@@ -132,7 +94,7 @@ def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3), env=None):
 
 def test_prompt_sent_as_token_id_array(monkeypatch):
     """Input-side TITO: prompt is a raw int list, not text; return_token_ids set."""
-    turn, _, sess = _run(monkeypatch, lambda url, kw: _FakeResp(200, _vllm_completion([10, 11])))
+    turn, _, sess = _run(monkeypatch, lambda url, kw: FakeResp(200, _vllm_completion([10, 11])))
     body = sess.posts[0][1]["json"]
     assert body["prompt"] == [1, 2, 3], "prompt must be the raw token-id array"
     assert isinstance(body["prompt"], list) and all(isinstance(i, int) for i in body["prompt"])
@@ -141,7 +103,7 @@ def test_prompt_sent_as_token_id_array(monkeypatch):
 
 def test_paired_ids_and_logprobs_from_one_response(monkeypatch):
     """Output-side TITO: ids + logprobs from the same response, aligned."""
-    turn, _, _ = _run(monkeypatch, lambda url, kw: _FakeResp(
+    turn, _, _ = _run(monkeypatch, lambda url, kw: FakeResp(
         200, _vllm_completion([10, 11, 12], logprobs=[-0.1, -0.2, -0.3])),
         env={"SLIME_COMPLETIONS_LOGPROBS": "1"})
     assert turn.output_ids == [10, 11, 12]
@@ -155,12 +117,12 @@ def test_no_logprobs_requested_leaves_ids_only(monkeypatch):
     saved = _env()
     os.environ.pop("SLIME_COMPLETIONS_LOGPROBS", None)
     try:
-        session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([5, 6])))
+        session = HandlerSession(lambda url, kw: FakeResp(200, _vllm_completion([5, 6])))
         monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, top_raw = asyncio.run(C.call_completions(
-            [1, 2], _Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
+            [1, 2], Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
     finally:
         _restore(saved)
     assert turn.output_ids == [5, 6]
@@ -170,18 +132,18 @@ def test_no_logprobs_requested_leaves_ids_only(monkeypatch):
 
 def test_stop_reason_mapping(monkeypatch):
     """length -> length, stop -> stop, at the capture boundary."""
-    t_len, _, _ = _run(monkeypatch, lambda url, kw: _FakeResp(
+    t_len, _, _ = _run(monkeypatch, lambda url, kw: FakeResp(
         200, _vllm_completion([1], finish="length")))
     assert t_len.finish_reason == "length"
     assert t_len.sequence.stop_reason == "length"
 
-    t_stop, _, _ = _run(monkeypatch, lambda url, kw: _FakeResp(
+    t_stop, _, _ = _run(monkeypatch, lambda url, kw: FakeResp(
         200, _vllm_completion([1], finish="stop")))
     assert t_stop.finish_reason == "stop"
     assert t_stop.sequence.stop_reason == "stop"
 
     # tool_calls is a normal stop from the sampling perspective
-    t_tool, _, _ = _run(monkeypatch, lambda url, kw: _FakeResp(
+    t_tool, _, _ = _run(monkeypatch, lambda url, kw: FakeResp(
         200, _vllm_completion([1], finish="tool_calls")))
     assert t_tool.sequence.stop_reason == "stop"
 
@@ -191,7 +153,7 @@ def test_logprobs_without_token_ids_dropped(monkeypatch):
     saved = _env(SLIME_COMPLETIONS_LOGPROBS="1")
     try:
         # response has token_logprobs but no token_ids field
-        session = _FakeSession(lambda url, kw: _FakeResp(200, {
+        session = HandlerSession(lambda url, kw: FakeResp(200, {
             "choices": [{"text": "x", "finish_reason": "stop",
                          "logprobs": {"token_logprobs": [-0.1, -0.2]}}],
             "usage": {"prompt_tokens": 2, "completion_tokens": 2}}))
@@ -199,7 +161,7 @@ def test_logprobs_without_token_ids_dropped(monkeypatch):
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, _ = asyncio.run(C.call_completions(
-            [1], _Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
+            [1], Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
     finally:
         _restore(saved)
     assert turn.output_ids == [], "no ids returned"
@@ -210,31 +172,28 @@ def test_mismatched_lengths_raise_at_construction(monkeypatch):
     """Server returns unequal id/logprob counts -> fail at the boundary, not later."""
     saved = _env(SLIME_COMPLETIONS_LOGPROBS="1")
     try:
-        session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion(
+        session = HandlerSession(lambda url, kw: FakeResp(200, _vllm_completion(
             [1, 2, 3], logprobs=[-0.1, -0.2])))  # 3 ids, 2 logprobs
         monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         with pytest.raises(ValueError, match="logprobs length"):
             asyncio.run(C.call_completions(
-                [1], _Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
+                [1], Session(), {"max_tokens": 4}, adapter=adapter, session_id="c-sid"))
     finally:
         _restore(saved)
 
 
 def test_context_cap_short_circuits(monkeypatch):
     """Prompt past max_context_tokens returns length without hitting the network."""
-    class _Capped(_Session):
-        max_context_tokens = 4
-
     saved = _env()
-    session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([1])))
+    session = HandlerSession(lambda url, kw: FakeResp(200, _vllm_completion([1])))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         adapter._inbound_auth = {}
         turn, _ = asyncio.run(C.call_completions(
-            [1, 2, 3, 4, 5], _Capped(), {"max_tokens": 16}, adapter=adapter, session_id="c-sid"))
+            [1, 2, 3, 4, 5], Session(max_context_tokens=4), {"max_tokens": 16}, adapter=adapter, session_id="c-sid"))
     finally:
         _restore(saved)
     assert turn.finish_reason == "length"
@@ -245,7 +204,7 @@ def test_context_cap_short_circuits(monkeypatch):
 def test_upstream_error_raises(monkeypatch):
     """A 4xx/5xx surfaces instead of yielding an empty turn."""
     with pytest.raises(RuntimeError, match="completions upstream 503"):
-        _run(monkeypatch, lambda url, kw: _FakeResp(503, {"error": "down"}))
+        _run(monkeypatch, lambda url, kw: FakeResp(503, {"error": "down"}))
 
 
 # --------------------------------------------------------------------------- #
@@ -256,7 +215,7 @@ def test_upstream_error_raises(monkeypatch):
 def test_completions_is_token_level_and_routed(monkeypatch):
     """SamplingUpstream; sample() builds a SamplingResult through call_completions."""
     saved = _env()
-    session = _FakeSession(lambda url, kw: _FakeResp(200, _vllm_completion([7, 8])))
+    session = HandlerSession(lambda url, kw: FakeResp(200, _vllm_completion([7, 8])))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
@@ -265,7 +224,7 @@ def test_completions_is_token_level_and_routed(monkeypatch):
         r = asyncio.run(adapter.upstream.sample(
             MidStreamRequest(translated=[{"role": "user", "content": "hi"}], tools_schema=None,
                              body={"max_tokens": 4}, prompt_ids=[], inbound_auth={},
-                             downstream_format="messages", session=_Session(), session_id="c-sid")))
+                             downstream_format="messages", session=Session(), session_id="c-sid")))
     finally:
         _restore(saved)
     assert r.content_blocks is None, "token-level: no content blocks"
@@ -283,7 +242,7 @@ def test_sample_topk_logprobs_wired_end_to_end(monkeypatch):
         logprobs=[-0.1, -0.2],
         topk=[{"foo": -0.30, "bar": -0.40, "baz": -0.50},
               {"qux": -0.60, "quux": -0.70, "corge": -0.80}])
-    session = _FakeSession(lambda url, kw: _FakeResp(200, payload))
+    session = HandlerSession(lambda url, kw: FakeResp(200, payload))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env(SLIME_COMPLETIONS_LOGPROBS="1",
                  SLIME_COMPLETIONS_TOP_LOGPROBS=str(k))
@@ -293,7 +252,7 @@ def test_sample_topk_logprobs_wired_end_to_end(monkeypatch):
         r = asyncio.run(adapter.upstream.sample(
             MidStreamRequest(translated=[{"role": "user", "content": "hi"}], tools_schema=None,
                              body={"max_tokens": 4}, prompt_ids=[], inbound_auth={},
-                             downstream_format="messages", session=_Session(), session_id="c-sid")))
+                             downstream_format="messages", session=Session(), session_id="c-sid")))
     finally:
         _restore(saved)
 

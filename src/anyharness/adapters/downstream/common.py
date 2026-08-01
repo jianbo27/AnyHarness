@@ -2,8 +2,8 @@
 
 These are the symbols the messages/chat/responses implementations all reach for,
 factored here so no protocol file imports another protocol file (which would
-re-introduce the cycle the split removes): each protocol module may top-level
-import this ``_common`` and :mod:`anyharness.adapters.common`, and nothing else.
+re-introduce the cycle the split removes): each protocol module top-level imports
+this ``common`` and nothing else from the package.
 
 Kept behaviour-identical to the originals in ``anthropic.py`` (verbatim move).
 """
@@ -16,7 +16,12 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters.downstream import sid_from_bearer, tool_call_dict
+# sid_from_bearer / tool_call_dict live on this package's __init__; import them
+# lazily (used only inside function bodies below) so common.py is importable
+# before downstream/__init__ finishes initializing (no load-time cycle).
+
+
+
 
 
 class ContentBlock(dict):
@@ -493,6 +498,7 @@ def _build_reply_parts_from_blocks(
                 text_parts.append(_json.dumps(b, ensure_ascii=False))
         elif bt == "tool_use":
             has_tool_use = True
+            from anyharness.adapters.downstream import tool_call_dict
             manager_tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
         elif bt == "code":
             # production converter appends code content as text
@@ -553,4 +559,5 @@ def _request_session_id(request: web.Request) -> str:
     sid = os.environ.get("SLIME_SESSION_ID")
     if sid:
         return sid
+    from anyharness.adapters.downstream import sid_from_bearer
     return sid_from_bearer(request) or (request.headers.get("X-Api-Key") or "").strip() or "default"

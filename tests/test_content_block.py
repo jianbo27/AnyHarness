@@ -25,7 +25,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anyharness.adapters._common import (  # noqa: E402
+from anyharness.adapters.downstream.common import (  # noqa: E402
     CodeBlock,
     ContentBlock,
     DocumentBlock,
@@ -303,7 +303,7 @@ def test_all_known_wire_types_in_sample_table():
     _BLOCK_TYPES) has at least one sample in _BLOCK_SAMPLES. If a new type is
     added to the factory map without a sample here, the lossless/idempotent
     invariants silently stop covering it."""
-    from anyharness.adapters._common import _BLOCK_TYPES
+    from anyharness.adapters.downstream.common import _BLOCK_TYPES
     sampled_types = {b.get("type") for _, b, _ in _BLOCK_SAMPLES if b.get("type")}
     missing = set(_BLOCK_TYPES) - sampled_types
     assert not missing, f"factory types without a sample: {sorted(missing)}"

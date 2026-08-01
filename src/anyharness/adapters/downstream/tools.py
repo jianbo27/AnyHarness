@@ -1,7 +1,7 @@
 """Typed dict-subclasses for the tool-call wire objects, centralized here.
 
 The wire boundary is JSON, so these are ``dict`` subclasses with ``__slots__ = ()``
-(mirroring :class:`~anyharness.adapters._common.ContentBlock` / :class:`ToolMessage`):
+(mirroring :class:`~anyharness.adapters.downstream.common.ContentBlock` / :class:`ToolMessage`):
 they round-trip through ``json.dumps`` unchanged, ``==`` stays plain dict equality
 (the trajectory tree's history-matching contract), and they add typed read
 properties + factory functions so tool def/call/arg/param/result are accessed
@@ -13,7 +13,7 @@ Five objects, one per tool-call concept:
 * :class:`ToolCall`      — an assistant tool *call*: ``{type, id?, function:{name, arguments}}``.
 * :class:`ToolArg`       — the call's *arguments* (dict in the tree, JSON-string on the OpenAI live wire).
 * :class:`ToolCallParam` — a tool message's ``tool_call_id`` *pairing* (which call this result answers).
-* :class:`ToolResult`    — a ``role:tool`` message; alias of :class:`~anyharness.adapters._common.ToolMessage`
+* :class:`ToolResult`    — a ``role:tool`` message; alias of :class:`~anyharness.adapters.downstream.common.ToolMessage`
   (content is excluded from ``==`` so a blanked/reclaimed tool result still matches history).
 
 Construction is via :func:`tool_def_from_dict` / :func:`tool_call_from_dict`, which
@@ -138,7 +138,7 @@ class ToolResult(dict):
     """A ``role:tool`` message (a tool call's result) whose ``content`` is excluded
     from ``==``.
 
-    Behaviourally identical to :class:`~anyharness.adapters._common.ToolMessage`:
+    Behaviourally identical to :class:`~anyharness.adapters.downstream.common.ToolMessage`:
     Claude Code reclaims tokens by blanking a large tool result to ``""`` on a
     later turn and restoring it later still, and the trajectory tree matches
     history by full dict equality — so a blank replay would NOT equal the stored

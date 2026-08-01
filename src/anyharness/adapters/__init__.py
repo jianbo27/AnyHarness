@@ -2,16 +2,18 @@
 
 ``MetaAdapter`` is the concrete adapter (registers /v1/messages,
 /v1/chat/completions, /v1/responses); the per-protocol translate/respond logic
-lives in :mod:`anyharness.adapters.messages`, :mod:`...chat`, :mod:`...responses`,
-and shared helpers in :mod:`anyharness.adapters._common`. The package facade
-re-exports the adapter + the commonly-used protocol functions so callers can
+lives in the :mod:`anyharness.adapters.downstream` package —
+:mod:`...downstream.messages`, :mod:`...downstream.chat`,
+:mod:`...downstream.responses`, with shared wire-shape helpers in
+:mod:`...downstream.common`. This package facade re-exports the adapter + the
+commonly-used protocol functions so callers can
 ``from anyharness.adapters import MetaAdapter, _translate_messages`` without
 reaching into the protocol submodules. The upstream call inside
 BaseAdapter._run_turn is pluggable via UPSTREAM_MODE
 (sglang | messages | chat | responses | mint | completions).
 """
 
-from anyharness.adapters._common import (
+from anyharness.adapters.downstream.common import (
     ContentBlock,
     TextBlock,
     ToolUseBlock,
@@ -30,7 +32,7 @@ from anyharness.adapters._common import (
     _sse_stream,
 )
 from anyharness.adapters.downstream.adapter import MetaAdapter
-from anyharness.adapters.chat import (
+from anyharness.adapters.downstream.chat import (
     _respond_chat,
     _translate_chat,
     chat_response_to_blocks,
@@ -56,7 +58,7 @@ from anyharness.adapters.upstream import (
     ImageAssetPointerChunk,
     chunk_from_dict,
 )
-from anyharness.adapters.messages import (
+from anyharness.adapters.downstream.messages import (
     _build_reply_parts,
     _count_tokens,
     _fold_mid_list_system_into_user,
@@ -68,7 +70,7 @@ from anyharness.adapters.messages import (
     chat_tools_to_anthropic_tools,
     hub_to_anthropic_messages,
 )
-from anyharness.adapters.responses import (
+from anyharness.adapters.downstream.responses import (
     _respond_responses,
     _responses_sse_stream,
     _translate_responses,

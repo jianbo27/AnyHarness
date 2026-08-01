@@ -955,7 +955,7 @@ def test_build_reply_preserves_non_standard_block_types():
     """_build_reply_parts_from_blocks must not silently drop code / reasoning /
     redacted_thinking / unknown blocks — they fall back to text (matching the
     production converter's content_part_to_text)."""
-    from anyharness.adapters._common import _build_reply_parts_from_blocks
+    from anyharness.adapters.downstream.common import _build_reply_parts_from_blocks
 
     mm, stop = _build_reply_parts_from_blocks(
         [
@@ -989,7 +989,7 @@ def test_tool_result_blanked_does_not_fork():
     NOT fork: the blanked replay must match the stored real-content tool node,
     and the real content must survive into the SFT dump (ToolMessage excludes
     content from == but keeps it for subscript/json)."""
-    from anyharness.adapters.messages import _translate_messages
+    from anyharness.adapters.downstream.messages import _translate_messages
 
     mgr = TrajectoryManager()
     sid = "blank"
@@ -1030,7 +1030,7 @@ def test_tool_result_blanked_does_not_fork():
 def test_chat_response_to_blocks_tool_call_dict_args():
     """litellm emits tool_calls.arguments as a JSON STRING; chat_response_to_blocks
     must normalize to a dict (the tree/dump shape) and emit tool_use blocks."""
-    from anyharness.adapters.chat import chat_response_to_blocks
+    from anyharness.adapters.downstream.chat import chat_response_to_blocks
 
     class _Fn:
         name = "Read"

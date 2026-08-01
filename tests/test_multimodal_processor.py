@@ -52,7 +52,7 @@ def test_image_config_qwen_vl_defaults(mm):
 
 def test_append_media_chunk_jpeg_reencode(mm):
     """A PNG base64 source -> ImageChunk with JPEG bytes + expected_tokens."""
-    from anyharness.adapters._common import ImageBlock
+    from anyharness.adapters.downstream.common import ImageBlock
     from anyharness.adapters.upstream import ImageChunk
     png = _png_b64()
     mb = ImageBlock({"type": "image",
@@ -68,7 +68,7 @@ def test_append_media_chunk_jpeg_reencode(mm):
 
 
 def test_append_media_chunk_url_pointer(mm):
-    from anyharness.adapters._common import ImageBlock
+    from anyharness.adapters.downstream.common import ImageBlock
     from anyharness.adapters.upstream import ImageAssetPointerChunk
     mb = ImageBlock({"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}})
     chunks: list = []

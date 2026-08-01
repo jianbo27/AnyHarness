@@ -131,7 +131,7 @@ class AdapterTokenizer:
 
         See :func:`_render_prompt_chunks` for the splitting algorithm; this method
         owns the cached vision-placeholder ids."""
-        from anyharness.adapters._common import block_from_dict
+        from anyharness.adapters.downstream.common import block_from_dict
         media: list = []
         for m in messages:
             if not isinstance(m, dict):

@@ -125,6 +125,145 @@ def _render_token_ids(
     )
     ids = enc["input_ids"] if hasattr(enc, "__getitem__") and "input_ids" in enc else enc
     return list(ids)
+
+
+# Vision-placeholder token names the chat template emits for an image block.
+# Qwen3-VL: <|vision_start|><|image_pad|>...<|vision_end|>; other VL models use
+# <image> / <|IMAGE|> / <image_pad>. Add as new templates surface. Each is a
+# contiguous [start_token, pad_token*, end_token?] run.
+_VISION_PLACEHOLDER_TOKENS = (
+    ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>"),   # Qwen3-VL
+    ("<|vision_start|>", "<|image_pad|>", None),
+    ("<image>", "<image>", None),                               # Llama-style single
+)
+
+
+def _render_prompt_chunks(
+    messages: list[dict],
+    tokenizer,
+    *,
+    tools: list[dict] | None,
+    add_generation_prompt: bool = True,
+) -> list[dict]:
+    """Render messages to tinker/mint ``prompt.chunks``: ``encoded_text`` chunks
+    interleaved with ``image`` / ``image_asset_pointer`` chunks at each image's
+    position.
+
+    The chat template renders an image block as a vision-placeholder token run
+    (e.g. ``<|vision_start|><|image_pad|><|vision_end|>``). We render the whole
+    conversation once (preserving role wrapping), then split the token stream at
+    each placeholder run: the text before it is one ``encoded_text`` chunk, the
+    run is replaced by an ``image``/``image_asset_pointer`` chunk carrying the
+    matching MediaBlock's bytes/url, and the text after continues. Image blocks
+    pair to placeholder runs in content order.
+
+    When no image blocks are present (or the tokenizer has no vision placeholder
+    tokens), this returns a single ``[{"type":"encoded_text","tokens":prompt_ids}]``
+    — byte-identical to the old prompt_ids path.
+    """
+    # collect image MediaBlocks in content order across all messages
+    from anyharness.adapters._common import block_from_dict
+    media: list = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") in (
+                    "image", "image_url", "input_image", "video_url", "input_audio",
+                    "audio", "document", "input_file"):
+                    media.append(block_from_dict(b))
+    if not media:
+        # fast path: no media -> one encoded_text chunk, same as prompt_ids
+        ids = _render_token_ids(messages, tokenizer, tools=tools,
+                               add_generation_prompt=add_generation_prompt)
+        return [{"type": "encoded_text", "tokens": ids}]
+
+    # render once, then find the placeholder token ids for this tokenizer
+    ids = _render_token_ids(messages, tokenizer, tools=tools,
+                           add_generation_prompt=add_generation_prompt)
+    def _tid(name: str) -> int | None:
+        try:
+            t = tokenizer.convert_tokens_to_ids(name)
+        except Exception:
+            return None
+        # convert_tokens_to_ids returns the unk id (<unk>) for unknown names; treat
+        # that as "not found" so we don't splice on the unk token.
+        if t is None or t == getattr(tokenizer, "unk_token_id", None):
+            return None
+        return t
+
+    # pick the first placeholder-token family this tokenizer actually has
+    start_id = end_id = pad_id = None
+    for vs, pad, ve in _VISION_PLACEHOLDER_TOKENS:
+        s, p = _tid(vs), _tid(pad)
+        e = _tid(ve) if ve else None
+        if s is not None and p is not None:
+            start_id, pad_id, end_id = s, p, e
+            break
+    if start_id is None or pad_id is None:
+        # tokenizer has no vision placeholders: fall back to a single chunk (image
+        # bytes can't be placed; the served model isn't vision-capable for this
+        # template). Image bytes are dropped — matches the pre-multimodal behavior.
+        return [{"type": "encoded_text", "tokens": ids}]
+
+    # walk the token stream, splitting at each [start, pad*, end?] run
+    chunks: list[dict] = []
+    i = 0
+    n = len(ids)
+    media_idx = 0
+    text_run: list[int] = []
+    while i < n:
+        if ids[i] == start_id:
+            # flush preceding text
+            if text_run:
+                chunks.append({"type": "encoded_text", "tokens": text_run})
+                text_run = []
+            # consume the placeholder run: start, pad*, optional end
+            j = i + 1
+            while j < n and ids[j] == pad_id:
+                j += 1
+            if end_id is not None and j < n and ids[j] == end_id:
+                j += 1
+            # emit the image chunk for the matching media block (in order)
+            if media_idx < len(media):
+                mb = media[media_idx]
+                media_idx += 1
+                _append_media_chunk(chunks, mb)
+            i = j
+        else:
+            text_run.append(ids[i])
+            i += 1
+    if text_run:
+        chunks.append({"type": "encoded_text", "tokens": text_run})
+    return chunks
+
+
+def _append_media_chunk(chunks: list[dict], mb) -> None:
+    """Append the right image/media chunk for a MediaBlock to ``chunks``.
+
+    base64 source -> ``{type:"image", data, format}``; url source ->
+    ``{type:"image_asset_pointer", location, format}``. Non-image media (audio/
+    video/document) currently route to image chunks too (tinker's chunk union is
+    image-centric; a non-image medium falls back to its bytes under image, which
+    the backend rejects if it can't decode — better than silent drop)."""
+    mt = getattr(mb, "media_type", "") or ""
+    # format is png|jpeg per the ImageChunk schema; derive from media_type.
+    fmt = "png"
+    if "jpeg" in mt or "jpg" in mt:
+        fmt = "jpeg"
+    st = getattr(mb, "source_type", "")
+    if st in ("base64", "data_uri") and getattr(mb, "data", ""):
+        chunks.append({"type": "image", "data": mb.data, "format": fmt})
+    elif st == "url" and getattr(mb, "url", ""):
+        chunks.append({"type": "image_asset_pointer", "location": mb.url, "format": fmt})
+    else:
+        # file source or no payload: nothing to send (backend would 400 on a
+        # location-less pointer). Drop rather than emit a malformed chunk.
+        pass
+
+
 class _AttrView:
     """Read-only attribute view over a parsed JSON dict.
 
@@ -379,6 +518,22 @@ class BaseAdapter:
         if tok is None:
             return []
         return _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
+
+    def _render_prompt_chunks_for(
+        self, translated: list[dict], tools_schema: list[dict] | None
+    ) -> list[dict] | None:
+        """Render messages to tinker/mint ``prompt.chunks`` with image blocks
+        interleaved as ``image``/``image_asset_pointer`` chunks at their positions.
+
+        Returns ``None`` when no tokenizer is configured (the call_* builds a
+        single encoded_text chunk from prompt_ids). When the messages carry no
+        media, this returns one encoded_text chunk wrapping the whole prompt —
+        byte-identical to the prompt_ids path."""
+        tok = self.tokenizer
+        if tok is None:
+            return None
+        return _render_prompt_chunks(translated, tok, tools=tools_schema,
+                                     add_generation_prompt=True)
 
     def _completions_url(self) -> str:
         """The base URL for the completions upstream (SLIME_COMPLETIONS_BASE_URL),

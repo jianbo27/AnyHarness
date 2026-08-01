@@ -405,8 +405,10 @@ class MintUpstream(_DelegatingSamplingUpstream):
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
         prompt_ids = self._a._render_prompt_for(messages, tools_schema)
+        chunks = self._a._render_prompt_chunks_for(messages, tools_schema)
         turn, _ = await call_mint_sample(
-            prompt_ids, session, body, adapter=self._a, session_id=session_id
+            prompt_ids, session, body, adapter=self._a, session_id=session_id,
+            chunks=chunks,
         )
         return SamplingResult(turn=turn)
 
@@ -424,8 +426,10 @@ class TinkerUpstream(_DelegatingSamplingUpstream):
     async def sample(self, messages, tools_schema, body, session, session_id,
                      *, inbound_auth=None, downstream_format="messages"):
         prompt_ids = self._a._render_prompt_for(messages, tools_schema)
+        chunks = self._a._render_prompt_chunks_for(messages, tools_schema)
         turn = await call_tinker_sample(
-            prompt_ids, session, body, adapter=self._a, session_id=session_id
+            prompt_ids, session, body, adapter=self._a, session_id=session_id,
+            chunks=chunks,
         )
         return SamplingResult(turn=turn)
 
@@ -808,6 +812,7 @@ async def call_mint_sample(
     *,
     adapter: BaseAdapter,
     session_id: str | None = None,
+    chunks: list[dict] | None = None,
 ) -> TurnRecord:
     """POST one turn to a Mint/Mint ``/api/v1/asample`` and await its future.
 
@@ -850,7 +855,7 @@ async def call_mint_sample(
         asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
         payload: dict[str, Any] = {
             "num_samples": 1,
-            "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
+            "prompt": {"chunks": chunks or [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
             "sampling_params": sp.to_mint(),
             "sampling_session_id": ssid,
             "seq_id": seq_id,
@@ -1030,6 +1035,7 @@ async def call_tinker_sample(
     *,
     adapter: BaseAdapter,
     session_id: str | None = None,
+    chunks: list[dict] | None = None,
 ) -> TurnRecord:
     """POST one turn to a Thinking Machines Tinker ``/api/v1/asample`` and await
     its future. Natively token-in token-out (TITO): ``prompt.chunks[].tokens``
@@ -1071,7 +1077,7 @@ async def call_tinker_sample(
                "x-stainless-retry-count": "0", "x-stainless-read-timeout": "60"}
         payload: dict[str, Any] = {
             "num_samples": 1,
-            "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
+            "prompt": {"chunks": chunks or [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
             "sampling_params": sp.to_tinker(),
             "sampling_session_id": ssid,
             "seq_id": seq_id,

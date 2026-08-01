@@ -203,14 +203,15 @@ class AdapterTokenizer:
                         media.append(block_from_dict(b))
         ids = self.render_prompt_ids(messages, tools=tools,
                                      add_generation_prompt=add_generation_prompt)
+        from anyharness.adapters.upstream import EncodedTextChunk
         if not media:
-            return [{"type": "encoded_text", "tokens": ids}]
+            return [EncodedTextChunk.from_tokens(ids)]
         start_id, pad_id, end_id = self.vision_placeholder_ids
         if start_id is None or pad_id is None:
             # tokenizer has no vision placeholders: can't place images; fall back
             # to a single encoded_text chunk (image bytes dropped — the served
             # model isn't vision-capable for this template).
-            return [{"type": "encoded_text", "tokens": ids}]
+            return [EncodedTextChunk.from_tokens(ids)]
 
         chunks: list[dict] = []
         i, n = 0, len(ids)
@@ -219,7 +220,7 @@ class AdapterTokenizer:
         while i < n:
             if ids[i] == start_id:
                 if text_run:
-                    chunks.append({"type": "encoded_text", "tokens": text_run})
+                    chunks.append(EncodedTextChunk.from_tokens(text_run))
                     text_run = []
                 j = i + 1
                 while j < n and ids[j] == pad_id:
@@ -234,7 +235,7 @@ class AdapterTokenizer:
                 text_run.append(ids[i])
                 i += 1
         if text_run:
-            chunks.append({"type": "encoded_text", "tokens": text_run})
+            chunks.append(EncodedTextChunk.from_tokens(text_run))
         return chunks
 
     # -- tokenize / detokenize --
@@ -401,12 +402,11 @@ class AdapterTokenizer:
                 jpeg = raw if isinstance(raw, bytes) else b""
             data_b64 = base64.b64encode(jpeg).decode()
             et = self._expected_image_tokens(jpeg) if jpeg else None
-            chunk = {"type": "image", "data": data_b64, "format": fmt}
-            if et is not None:
-                chunk["expected_tokens"] = et
-            chunks.append(chunk)
+            from anyharness.adapters.upstream import ImageChunk
+            chunks.append(ImageChunk.from_bytes(data_b64, fmt=fmt, expected_tokens=et))
         elif st == "url" and getattr(mb, "url", ""):
-            chunks.append({"type": "image_asset_pointer", "location": mb.url, "format": fmt})
+            from anyharness.adapters.upstream import ImageAssetPointerChunk
+            chunks.append(ImageAssetPointerChunk.from_url(mb.url, fmt=fmt))
         else:
             pass
 

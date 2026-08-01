@@ -49,6 +49,13 @@ from anyharness.adapters.downstream import (
     tool_def_from_dict,
     tool_call_from_dict,
 )
+from anyharness.adapters.upstream import (
+    PromptChunk,
+    EncodedTextChunk,
+    ImageChunk,
+    ImageAssetPointerChunk,
+    chunk_from_dict,
+)
 from anyharness.adapters.messages import (
     _build_reply_parts,
     _count_tokens,

@@ -30,6 +30,13 @@ from aiohttp import web
 
 from anyharness.parsing import parse_model_output
 from anyharness.trajectory import MASK_LOGPROB, TopkLogprobs, TurnRecord
+from anyharness.adapters.upstream.chunks import (
+    PromptChunk,
+    EncodedTextChunk,
+    ImageChunk,
+    ImageAssetPointerChunk,
+    chunk_from_dict,
+)
 
 if TYPE_CHECKING:  # erase the upstream -> midstream runtime edge
     from anyharness.adapters.midstream import BaseAdapter
@@ -886,7 +893,7 @@ async def call_mint_sample(
         asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
         payload: dict[str, Any] = {
             "num_samples": 1,
-            "prompt": {"chunks": chunks or [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
+            "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
             "sampling_params": sp.to_mint(),
             "sampling_session_id": ssid,
             "seq_id": seq_id,
@@ -1108,7 +1115,7 @@ async def call_tinker_sample(
                "x-stainless-retry-count": "0", "x-stainless-read-timeout": "60"}
         payload: dict[str, Any] = {
             "num_samples": 1,
-            "prompt": {"chunks": chunks or [{"type": "encoded_text", "tokens": list(prompt_ids)}]},
+            "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
             "sampling_params": sp.to_tinker(),
             "sampling_session_id": ssid,
             "seq_id": seq_id,

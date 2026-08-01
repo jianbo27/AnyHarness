@@ -480,7 +480,7 @@ class BaseAdapter:
         so a default is supplied when the downstream body omits it (the Responses
         API spells it ``max_output_tokens``).
         """
-        from anyharness.adapters.messages import (
+        from anyharness.adapters.downstream.messages import (
             chat_tools_to_anthropic_tools,
             hub_to_anthropic_messages,
         )
@@ -653,7 +653,7 @@ class BaseAdapter:
         (Authorization/x-api-key) is forwarded via ``api_key`` when no explicit
         key is set, so a client's own credential reaches the upstream.
         """
-        from anyharness.adapters.chat import chat_response_to_blocks
+        from anyharness.adapters.downstream.chat import chat_response_to_blocks
 
         cfg = self.config.chat
         base_url = cfg.base_url or ""
@@ -758,7 +758,7 @@ class BaseAdapter:
         ``include=["message.output_text.logprobs"]``;
         ``SLIME_RESPONSES_TOP_LOGPROBS=N`` sets top-k.
         """
-        from anyharness.adapters.responses import responses_output_to_blocks
+        from anyharness.adapters.downstream.responses import responses_output_to_blocks
 
         cfg = self.config.responses
         base_url = cfg.base_url or ""
@@ -937,7 +937,7 @@ class BaseAdapter:
         rendering) is left to the adapter's _respond, which re-renders from the
         original body; here we only populate what the trajectory records.
         """
-        from anyharness.adapters._common import _build_reply_parts_from_blocks  # local to avoid cycle
+        from anyharness.adapters.downstream.common import _build_reply_parts_from_blocks  # local to avoid cycle
 
         blocks = self._recover_text_tool_calls(blocks, tools_schema)
         manager_message, stop_reason = _build_reply_parts_from_blocks(blocks, finish)

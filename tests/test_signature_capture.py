@@ -118,7 +118,7 @@ def _body_with_cc_quirks() -> dict:
 
 
 def test_context_management_stripped():
-    from anyharness.adapters.messages import _strip_cache_control_scope
+    from anyharness.adapters.downstream.messages import _strip_cache_control_scope
     body = _body_with_cc_quirks()
     _strip_cache_control_scope(body)
     body.pop("context_management", None)

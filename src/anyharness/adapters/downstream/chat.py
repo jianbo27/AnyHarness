@@ -15,7 +15,7 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters._common import ToolMessage, _sse_stream, block_from_dict
+from anyharness.adapters.downstream.common import ToolMessage, _sse_stream, block_from_dict
 
 
 # ChatDownstream has moved to anyharness.adapters.downstream.impls

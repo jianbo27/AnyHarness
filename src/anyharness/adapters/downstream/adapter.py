@@ -5,10 +5,10 @@ subclass: it registers the three inbound routes (``/v1/messages``,
 ``/v1/chat/completions``, ``/v1/responses``), supplies the shared hooks
 (session-id resolution, body preprocessing), and delegates each format's
 translate/respond to its :class:`~anyharness.adapters.downstream.DownstreamFormat`
-impl in :mod:`anyharness.adapters.messages` / :mod:`...chat` / :mod:`...responses`.
+impl in :mod:`anyharness.adapters.downstream.messages` / :mod:`...downstream.chat` / :mod:`...downstream.responses`.
 
 The per-protocol translation and rendering logic lives in those modules (and the
-shared helpers in :mod:`anyharness.adapters._common`); this module holds only
+shared helpers in :mod:`anyharness.adapters.downstream.common`); this module holds only
 the adapter wiring. Import the protocol functions directly from their modules.
 """
 
@@ -19,7 +19,7 @@ import logging
 from aiohttp import web
 
 from anyharness.adapters.midstream import BaseAdapter, Reply, manager_finish_reason
-from anyharness.adapters.messages import (
+from anyharness.adapters.downstream.messages import (
     _build_reply_parts,
     _count_tokens,
     _fold_mid_list_system_into_user,
@@ -29,9 +29,9 @@ from anyharness.adapters.messages import (
     _tools_to_chat_tools,
     _translate_messages,
 )
-from anyharness.adapters._common import _request_session_id
-from anyharness.adapters.chat import _respond_chat, _translate_chat
-from anyharness.adapters.responses import _respond_responses, _translate_responses
+from anyharness.adapters.downstream.common import _request_session_id
+from anyharness.adapters.downstream.chat import _respond_chat, _translate_chat
+from anyharness.adapters.downstream.responses import _respond_responses, _translate_responses
 
 logger = logging.getLogger(__name__)
 

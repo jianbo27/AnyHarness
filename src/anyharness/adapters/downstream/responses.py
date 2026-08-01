@@ -15,7 +15,7 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters._common import ToolMessage, block_from_dict
+from anyharness.adapters.downstream.common import ToolMessage, block_from_dict
 from anyharness.adapters.downstream import tool_call_dict
 
 

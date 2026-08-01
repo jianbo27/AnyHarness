@@ -19,7 +19,7 @@ from typing import Any
 
 from aiohttp import web
 
-from anyharness.adapters._common import ToolMessage
+from anyharness.adapters.downstream.common import ToolMessage
 from anyharness.adapters.midstream import Reply, manager_finish_reason
 from anyharness.adapters.downstream import flatten_content, tool_call_dict
 from anyharness.parsing import ParsedModelOutput

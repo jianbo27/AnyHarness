@@ -53,7 +53,7 @@ def _raw_bytes(data) -> bytes:
 
 def iter_image_blocks(messages: list[dict]):
     """Yield the image MediaBlocks of ``messages`` in content order."""
-    from anyharness.adapters._common import block_from_dict
+    from anyharness.adapters.downstream.common import block_from_dict
     for m in messages:
         if not isinstance(m, dict):
             continue

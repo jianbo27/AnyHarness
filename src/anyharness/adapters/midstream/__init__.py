@@ -55,6 +55,12 @@ from anyharness.adapters.upstream import (
     call_completions,
     call_mint_sample,
     call_tinker_sample,
+    # Anthropic-messages response parsers (serverupstream owns them now; the
+    # bare-name calls in _call_messages_upstream below must resolve at module
+    # scope — importing them here fixes the latent NameError where the messages
+    # path called them without an import).
+    _parse_messages_json,
+    _consume_messages_sse,
 )
 from anyharness.adapters.downstream import _health
 from anyharness.adapters.midstream.multimodal import MultimodalProcessor

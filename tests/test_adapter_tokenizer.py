@@ -165,3 +165,28 @@ def test_image_data_uris_none_without_images(atok):
     """No image blocks -> None (caller omits sglang's image_data field)."""
     assert atok.image_data_uris([{"role": "user", "content": "hi"}]) is None
     assert atok.image_data_uris([{"role": "user", "content": [{"type": "text", "text": "x"}]}]) is None
+
+
+def test_image_base64_list_for_vllm(atok):
+    """vLLM's multi_modal_data.image wants raw base64 (no data: prefix), vs
+    sglang's data-URI. Both re-encode PNG->JPEG and extract in content order."""
+    import io, base64
+    from PIL import Image
+    pil = Image.new("RGBA", (64, 64), (255, 0, 0, 255))
+    buf = io.BytesIO(); pil.save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode()
+    msgs = [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+        {"type": "text", "text": "x"},
+        {"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}},
+    ]}]
+    items = atok.image_base64_list(msgs)
+    assert items is not None and len(items) == 2
+    # base64 source -> raw JPEG base64 (no data: prefix), valid JPEG when decoded
+    assert not items[0].startswith("data:")
+    assert base64.b64decode(items[0])[:2] == b"\xff\xd8"
+    # url passes through
+    assert items[1] == "https://x/a.jpg"
+    # contrast: image_data_uris wraps the same base64 in a data: prefix
+    uris = atok.image_data_uris(msgs)
+    assert uris[0].startswith("data:image/") and uris[0].endswith(items[0])

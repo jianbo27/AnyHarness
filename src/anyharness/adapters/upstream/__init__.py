@@ -460,9 +460,11 @@ class CompletionsUpstream(_DelegatingSamplingUpstream):
         )
         if not prompt_ids:
             prompt_ids = self._a._render_prompt_for(messages, tools_schema)
+        image_data = (self._a.tokenizer.image_base64_list(messages)
+                      if self._a.tokenizer is not None else None)
         turn, top_k = await call_completions(
             prompt_ids, session, body, adapter=self._a, session_id=session_id,
-            inbound_auth=inbound_auth or {},
+            inbound_auth=inbound_auth or {}, image_data=image_data,
         )
         k = self._a.config.completions.top_logprobs or None
         return SamplingResult(
@@ -632,6 +634,7 @@ async def call_completions(
     adapter: BaseAdapter,
     session_id: str | None = None,
     inbound_auth: dict | None = None,
+    image_data: list[str] | None = None,
 ) -> tuple[TurnRecord, list[dict[str, float]] | None]:
     """POST one turn to a vLLM (or sglang OpenAI-serve) ``/v1/completions`` and pack
     the reply into a TurnRecord. Token-in token-out: the prompt goes out as a raw
@@ -642,6 +645,11 @@ async def call_completions(
     :func:`call_sglang_generate`. The optional top-k (``top_logprobs``) is returned
     raw for ``_completions_topk_to_typed`` to convert — it is a ``list[dict[str,
     float]]`` here, not the sglang list-of-pairs shape.
+
+    Multimodal: ``image_data`` (list of base64 strings, NOT data-URIs — vLLM decodes
+    the base64 payload directly) is forwarded as vLLM's ``multi_modal_data.image``.
+    Like sglang, the placeholder tokens stay in ``prompt_ids`` (vLLM pairs them to
+    the image_data). Omitted when there are no images.
     """
     logger = adapter.logger
     cfg = adapter.config.completions
@@ -678,6 +686,8 @@ async def call_completions(
         "stream": False,
         "return_token_ids": True,  # top-level, the only place vLLM reads it
     }
+    if image_data:
+        payload["multi_modal_data"] = {"image": image_data}
     if want_logprobs:
         payload["logprobs"] = max(1, top_k) if top_k > 0 else 1
 

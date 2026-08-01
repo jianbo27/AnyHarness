@@ -410,17 +410,20 @@ class AdapterTokenizer:
         else:
             pass
 
-    def image_data_uris(self, messages: list[dict]) -> list[str] | None:
-        """Extract image data-URIs (``data:<mime>;base64,...``) in content order,
-        for sglang's ``image_data`` field (separate from input_ids — sglang pairs
-        each URI to the ``<|image_pad|>`` placeholder run in the prompt). Returns
-        None when there are no image blocks (so the caller omits the field).
+    def image_items(self, messages: list[dict], *, data_uri: bool) -> list[str] | None:
+        """Extract images in content order for a backend's multimodal field.
 
-        base64 image blocks are re-encoded as JPEG (the vision encoder's format)
-        and wrapped as data URIs. URL images pass through as-is (sglang fetches).
+        ``data_uri=True`` (sglang) -> each base64 image is re-encoded as JPEG and
+        wrapped as a ``data:<mime>;base64,...`` URI (sglang misreads raw base64 as a
+        file path); URL images pass through unchanged.
+        ``data_uri=False`` (vLLM) -> each base64 image is re-encoded as JPEG and
+        emitted as raw base64 (vLLM decodes the base64 payload directly); URL images
+        pass through unchanged.
+
+        Returns None when there are no image blocks (caller omits the field).
         """
         from anyharness.adapters._common import block_from_dict
-        uris: list[str] = []
+        out: list[str] = []
         for m in messages:
             if not isinstance(m, dict):
                 continue
@@ -434,8 +437,6 @@ class AdapterTokenizer:
                 mb = block_from_dict(b)
                 st = getattr(mb, "source_type", "")
                 if st in ("base64", "data_uri"):
-                    # re-encode to JPEG + wrap as data URI (sglang reads data: URIs;
-                    # raw base64 is misread as a file path)
                     import io as _io, base64 as _b64
                     try:
                         from PIL import Image
@@ -444,14 +445,22 @@ class AdapterTokenizer:
                         if pil.mode in ("RGBA", "LA", "P"):
                             pil = pil.convert("RGB")
                         buf = _io.BytesIO(); pil.save(buf, format="JPEG")
-                        mt = mb.media_type or "image/jpeg"
-                        uris.append(f"data:{mt};base64," + _b64.b64encode(buf.getvalue()).decode())
+                        b64 = _b64.b64encode(buf.getvalue()).decode()
+                        out.append(f"data:{mb.media_type or 'image/jpeg'};base64,{b64}" if data_uri else b64)
                     except Exception:
                         if mb.data:
-                            uris.append(f"data:{mb.media_type or 'image/jpeg'};base64,{mb.data}")
+                            out.append(f"data:{mb.media_type or 'image/jpeg'};base64,{mb.data}" if data_uri else mb.data)
                 elif st == "url":
-                    uris.append(mb.url)
-        return uris or None
+                    out.append(mb.url)
+        return out or None
+
+    def image_data_uris(self, messages: list[dict]) -> list[str] | None:
+        """sglang's image_data: JPEG data-URIs (``data:<mime>;base64,...``)."""
+        return self.image_items(messages, data_uri=True)
+
+    def image_base64_list(self, messages: list[dict]) -> list[str] | None:
+        """vLLM's multi_modal_data.image: raw base64 JPEG strings (no data: prefix)."""
+        return self.image_items(messages, data_uri=False)
 
     @staticmethod
     def _normalize_tool_call_args(messages: list[dict]) -> list[dict]:

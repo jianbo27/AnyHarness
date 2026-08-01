@@ -180,43 +180,55 @@ def test_make_downstream_request_routes_by_downstream_type():
 # --------------------------------------------------------------------------- #
 
 
-def test_L1_upstream_response_value_copies_isolate_token_lists():
-    """L1 — token lists are value-copied: mutating the caller's input list
-    must not leak into the carrier. Guards `list(output_ids)` / `list(log_probs)`."""
+def test_L1_upstream_response_ids_derived_readonly_off_turn():
+    """L1 — output_ids/output_log_probs/finish_reason are read-only views derived
+    off `turn` (never stored separately, never desync). Constructed with turn=;
+    the old output_ids=/output_log_probs=/finish_reason= kwargs are rejected.
+    Guards the SamplingResult-as-base contract: turn is the source of truth."""
     ids = [1, 2, 3]
     lps = [-0.1, -0.2, -0.3]
-    r = SglangUpStreamResponse(output_ids=ids, output_log_probs=lps,
-                               content_blocks=None, usage=None, finish_reason="stop")
-    # value-equal but distinct objects
-    assert r.output_ids == ids and r.output_ids is not ids
-    assert r.output_log_probs == lps and r.output_log_probs is not lps
-    # mutation isolation: caller mutates input, carrier stays unchanged
-    ids.append(99)
-    lps.append(-9.9)
-    assert r.output_ids == [1, 2, 3], "output_ids leaked caller mutation"
-    assert r.output_log_probs == [-0.1, -0.2, -0.3], "output_log_probs leaked caller mutation"
+    turn = TurnRecord(prompt_ids=[0], output_ids=ids, finish_reason="stop",
+                     output_log_probs=lps)
+    r = SglangUpStreamResponse(turn=turn)
+    # derived off turn — value-equal, and a fresh list each read (caller can't
+    # mutate the carrier by mutating the turn's list after construction)
+    assert r.output_ids == ids and r.output_ids is not turn.output_ids
+    assert r.output_log_probs == lps and r.output_log_probs is not turn.output_log_probs
+    assert r.finish_reason == "stop"
+    # the old flattened kwargs are rejected (they would desync from turn)
+    import pytest
+    with pytest.raises(TypeError):
+        SglangUpStreamResponse(output_ids=ids, output_log_probs=lps, finish_reason="stop")
+    # assignment is rejected (frozen dataclass base)
+    with pytest.raises(AttributeError):
+        r.output_ids = [9]
 
 
 def test_L2_upstream_response_reference_passthrough_for_blocks_and_usage():
     """L2 — content_blocks/usage are reference-passthrough (NOT copied). These
-    are read-only wire products; copying them would be waste AND would break
-    identity-sensitive downstream equality. Pins the asymmetry vs L1."""
+    are inherited SamplingResult fields; copying would break identity-sensitive
+    downstream equality. Pins the asymmetry vs L1 (turn-derived vs reference)."""
     cbs = [{"type": "text", "text": "x"}]
     usage = {"input_tokens": 5, "output_tokens": 2}
-    r = MessagesUpStreamResponse(content_blocks=cbs, usage=usage, finish_reason="stop")
+    turn = TurnRecord(prompt_ids=[], output_ids=[], finish_reason="stop",
+                      output_log_probs=[])
+    r = MessagesUpStreamResponse(turn=turn, content_blocks=cbs, usage=usage)
     assert r.content_blocks is cbs, "content_blocks copied — should pass through by reference"
     assert r.usage is usage, "usage copied — should pass through by reference"
 
 
-def test_L3_upstream_response_defaults_when_empty():
-    """L3 — None/missing token lists default to [] (not None), so consumers
-    never IndexError on a token-level backend that omitted them."""
-    r = SglangUpStreamResponse()
+def test_L3_upstream_response_turn_required_empty_output_via_turn():
+    """L3 — turn is now required (it carries output_ids/logprobs/finish_reason).
+    A backend with no output constructs an empty TurnRecord; output_ids then
+    reads [] off turn, never None, so consumers never IndexError."""
+    turn = TurnRecord(prompt_ids=[], output_ids=[], finish_reason="stop",
+                      output_log_probs=[])
+    r = SglangUpStreamResponse(turn=turn)
     assert r.output_ids == [] and isinstance(r.output_ids, list)
     assert r.output_log_probs == [] and isinstance(r.output_log_probs, list)
     assert r.content_blocks is None  # blocks stay None (token-level: no blocks)
     assert r.usage is None
-    assert r.finish_reason == "stop"  # default finish
+    assert r.finish_reason == "stop"  # off turn
 
 
 def test_L4_midstream_from_result_reference_passthrough_all_fields():

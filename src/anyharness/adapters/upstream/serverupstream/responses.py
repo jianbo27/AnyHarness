@@ -14,6 +14,7 @@ from anyharness.adapters.upstream.serverupstream.core import _DelegatingServerUp
 
 if TYPE_CHECKING:
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, ResponsesUpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +24,15 @@ class ResponsesUpstream(_DelegatingServerUpstream):
     Block-level; no TITO token ids on this API."""
 
 
-    async def sample(self, messages, tools_schema, body, session, session_id,
-                     *, inbound_auth=None, downstream_format="messages"):
-        turn = await self._a._call_responses_upstream(
+    async def sample(self, req: "UpStreamRequest") -> "ResponsesUpStreamResponse":
+        messages, tools_schema, body = req.messages, req.tools_schema, req.body
+        session, session_id, inbound_auth = req.session, req.session_id, req.inbound_auth
+        turn, blocks, usage = await self._a._call_responses_upstream(
             messages, tools_schema, body, session, session_id,
             inbound_auth=inbound_auth or {},
         )
-        return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
-                               usage=self._a._last_usage)
+        from anyharness.adapters.types import ResponsesUpStreamResponse
+        return ResponsesUpStreamResponse(turn=turn, content_blocks=blocks, usage=usage)
 
 
 __all__ = ["ResponsesUpstream"]

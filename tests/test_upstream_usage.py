@@ -120,15 +120,17 @@ def _chat_payload(content="ok", usage=None):
 def test_chat_upstream_surfaces_usage(monkeypatch):
     from anyharness.adapters import MetaAdapter
     from anyharness.adapters import upstream as C
+    from anyharness.adapters.types import MidStreamRequest
 
     session = _FakeSession(_chat_payload("ok", {"prompt_tokens": 19, "completion_tokens": 64}))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env("chat")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
-        r = asyncio.run(a.upstream.sample(
-            [{"role": "user", "content": "hi"}], None,
-            {"max_tokens": 8}, _S(), "u"))
+        r = asyncio.run(a.upstream.sample(MidStreamRequest(
+            translated=[{"role": "user", "content": "hi"}], tools_schema=None,
+            body={"max_tokens": 8}, prompt_ids=[], inbound_auth={},
+            downstream_format="messages", session=_S(), session_id="u")))
         assert r.usage == {"input_tokens": 19, "output_tokens": 64}
     finally:
         _restore(saved)
@@ -154,6 +156,7 @@ def test_result_usage_drives_token_counts():
 def test_token_level_is_sampling_upstream():
     """sglang/mint are SamplingUpstream (token-level, no usage surfacing)."""
     from anyharness.adapters import MetaAdapter
+    from anyharness.adapters.types import MidStreamRequest
 
     saved = _env("sglang-slash-generate")
     try:
@@ -174,15 +177,17 @@ def test_usage_falls_back_when_upstream_omits(monkeypatch):
     """No usage on the response -> SamplingResult.usage None -> local counts."""
     from anyharness.adapters import MetaAdapter
     from anyharness.adapters import upstream as C
+    from anyharness.adapters.types import MidStreamRequest
 
     session = _FakeSession(_chat_payload("ok", None))  # no usage key
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
     saved = _env("chat")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
-        r = asyncio.run(a.upstream.sample(
-            [{"role": "user", "content": "hi"}], None,
-            {"max_tokens": 8}, _S(), "u"))
+        r = asyncio.run(a.upstream.sample(MidStreamRequest(
+            translated=[{"role": "user", "content": "hi"}], tools_schema=None,
+            body={"max_tokens": 8}, prompt_ids=[], inbound_auth={},
+            downstream_format="messages", session=_S(), session_id="u")))
         assert r.usage is None
     finally:
         _restore(saved)

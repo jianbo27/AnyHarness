@@ -66,6 +66,7 @@ class _FakeSession:
 
 def _run(monkeypatch, tok, fake_session, **kw):
     from anyharness.adapters import MetaAdapter
+    from anyharness.adapters.types import MidStreamRequest
     monkeypatch.setattr("anyharness.adapters.upstream.aiohttp.ClientSession", lambda *a, **k: fake_session)
     saved = _env(**kw)
     try:
@@ -76,9 +77,9 @@ def _run(monkeypatch, tok, fake_session, **kw):
             max_context_tokens = 32768
 
         return asyncio.run(a.upstream.sample(
-            [{"role": "user", "content": "Say OK"}], None,
-            {"max_tokens": 8, "temperature": 0.0}, S(), "srv-tok",
-        ))
+            MidStreamRequest(translated=[{"role": "user", "content": "Say OK"}], tools_schema=None,
+                             body={"max_tokens": 8, "temperature": 0.0}, prompt_ids=[], inbound_auth={},
+                             downstream_format="messages", session=S(), session_id="srv-tok")))
     finally:
         _restore(saved)
 
@@ -157,6 +158,7 @@ def test_tools_forwarded_to_server_tokenize(monkeypatch):
         return _FakeResp(404, {})
 
     from anyharness.adapters import MetaAdapter
+    from anyharness.adapters.types import MidStreamRequest
     monkeypatch.setattr("anyharness.adapters.upstream.aiohttp.ClientSession", lambda *a, **k: _FakeSession(handler))
     saved = _env()
     try:
@@ -166,10 +168,11 @@ def test_tools_forwarded_to_server_tokenize(monkeypatch):
             sampling_defaults = {}
             max_context_tokens = 0
 
-        asyncio.run(a.upstream.sample(
-            [{"role": "user", "content": "go"}],
-            [{"type": "function", "function": {"name": "f", "parameters": {}}}],
-            {"max_tokens": 8}, S(), "t"))
+        asyncio.run(a.upstream.sample(MidStreamRequest(
+            translated=[{"role": "user", "content": "go"}],
+            tools_schema=[{"type": "function", "function": {"name": "f", "parameters": {}}}],
+            body={"max_tokens": 8}, prompt_ids=[], inbound_auth={},
+            downstream_format="messages", session=S(), session_id="t")))
     finally:
         _restore(saved)
     assert seen["tools"] == [{"type": "function", "function": {"name": "f", "parameters": {}}}]

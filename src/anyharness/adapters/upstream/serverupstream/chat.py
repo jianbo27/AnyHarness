@@ -16,6 +16,7 @@ from anyharness.adapters.upstream.serverupstream.core import _DelegatingServerUp
 
 if TYPE_CHECKING:
     from anyharness.adapters.midstream import BaseAdapter
+    from anyharness.adapters.types import UpStreamRequest, ChatUpStreamResponse
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +50,9 @@ class ChatUpstream(_DelegatingServerUpstream):
     Message-level (text blocks only, no token ids/logprobs)."""
 
 
-    async def sample(self, messages, tools_schema, body, session, session_id,
-                     *, inbound_auth=None, downstream_format="messages"):
+    async def sample(self, req: "UpStreamRequest") -> "ChatUpStreamResponse":
+        messages, tools_schema, body = req.messages, req.tools_schema, req.body
+        session, session_id, inbound_auth = req.session, req.session_id, req.inbound_auth
         # The Responses API uses FLAT tool shape ({type:function, name, parameters});
         # the chat upstream (OpenAI/vLLM) needs NESTED ({type:function,
         # function:{name,parameters}}). Normalize once here.
@@ -59,12 +61,12 @@ class ChatUpstream(_DelegatingServerUpstream):
         # no token ids or logprobs (token-level data comes from sglang /
         # vllm-slash-completions / mint). Both tool-free and tool-call-replay
         # turns go through the single native HTTP path.
-        turn = await self._a._call_chat_upstream(
+        turn, blocks, usage = await self._a._call_chat_upstream(
             messages, tools_schema, body, session, session_id,
             inbound_auth=inbound_auth or {},
         )
-        return SamplingResult(turn=turn, content_blocks=self._a._last_content_blocks,
-                               usage=self._a._last_usage)
+        from anyharness.adapters.types import ChatUpStreamResponse
+        return ChatUpStreamResponse(turn=turn, content_blocks=blocks, usage=usage)
 
 
 __all__ = ["ChatUpstream", "_nest_tools"]

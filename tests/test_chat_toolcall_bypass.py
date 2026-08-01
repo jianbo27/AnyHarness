@@ -16,6 +16,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from anyharness.adapters.types import MidStreamRequest  # noqa: E402
+
 ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
        "SLIME_CHAT_MODEL", "SLIME_CHAT_ARGS_AS_DICT", "SLIME_SESSION_ID")
 
@@ -90,7 +92,9 @@ def _run(monkeypatch, handler, *, body=None, prompt_ids=(1, 2, 3)):
         a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
         r = asyncio.run(a.upstream.sample(
-            [{"role": "user", "content": "hi"}], None, body or {"max_tokens": 8}, _S(), "b"))
+            MidStreamRequest(translated=[{"role": "user", "content": "hi"}], tools_schema=None,
+                             body=body or {"max_tokens": 8}, prompt_ids=[], inbound_auth={},
+                             downstream_format="messages", session=_S(), session_id="b")))
         return r, session
     finally:
         _restore(saved)
@@ -124,7 +128,9 @@ def test_tool_call_replay_native_http(monkeypatch):
         from anyharness.adapters import MetaAdapter
         a = MetaAdapter(tokenizer=None, sglang_url=None)
         a._inbound_auth = {}
-        r = asyncio.run(a.upstream.sample(msgs, None, {"max_tokens": 8}, _S(), "b"))
+        r = asyncio.run(a.upstream.sample(MidStreamRequest(
+            translated=msgs, tools_schema=None, body={"max_tokens": 8}, prompt_ids=[],
+            inbound_auth={}, downstream_format="messages", session=_S(), session_id="b")))
         assert len(session.posts) == 1
         assert r.turn.output_ids == []
         assert r.turn.output_log_probs == []

@@ -824,6 +824,16 @@ async def call_mint_sample(
     Two-step by design — ``asample`` returns ``{"request_id": ...}`` and the result
     is collected from ``/api/v1/retrieve_future``. Module-level (not a method) so
     tests can monkeypatch it, matching :func:`call_sglang_generate`.
+
+    Multimodal (VLM) — **UNSOLVED on mint**: ``chunks`` may carry ``image``/
+    ``image_asset_pointer`` chunks (the gateway accepts them, HTTP 200), but the
+    served mint checkpoints do not run the vision encoder — the model says "I
+    cannot see images". Verified across Qwen3.5-{4B,9B} + Qwen3.6-{27B,35B-A3B}
+    with 4 chunk shapes (PNG/JPEG × with/without expected_tokens); all fail while
+    tinker-prod with the same chunks succeeds (model describes "solid red square").
+    Likely mint deploys text-only checkpoints; revisit when mint serves a
+    vision-capable checkpoint. The ``chunks`` kwarg is wired so a future mint
+    vision checkpoint works without code change.
     """
     logger = adapter.logger
     cfg = adapter.config.mint

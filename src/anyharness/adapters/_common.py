@@ -125,6 +125,258 @@ class CodeBlock(ContentBlock):
         return self.get("code") or ""
 
 
+# ===========================================================================
+# Multimodal blocks (image / video / audio / document)
+# ===========================================================================
+#
+# The same medium has different wire shapes across the four backends AnyHarness
+# bridges. A single image is:
+#   * Anthropic Messages : {"type":"image", "source":{"type":"base64"|"url"|"file",
+#                           "media_type", "data"|"url"|"file_id"}}
+#   * OpenAI chat        : {"type":"image_url", "image_url":{"url", "detail"?}}
+#                           (url may be a "data:image/jpeg;base64,..." data URI)
+#   * OpenAI Responses   : {"type":"input_image", "image_url":{"url"}}
+#                           or {"type":"input_file", "file_id"|"file_data"}
+#   * sglang             : OpenAI chat shape + {"type":"video_url","video_url":{"url"}}
+#   * vLLM chat          : OpenAI image_url; native completions use multi_modal_data
+#
+# MediaBlock normalizes the read side (source_type / media_type / data / url work
+# regardless of which platform's shape the block carries) and gives each subclass
+# to_anthropic / to_openai_chat / to_openai_responses converters so a block parsed
+# from one backend's wire can be re-emitted on another. Dict subclasses with
+# __slots__=() — json/== unchanged, wire boundary stays JSON.
+
+
+class MediaBlock(ContentBlock):
+    """Base for multimodal content blocks (image / video / audio / document).
+
+    Provides platform-agnostic read access to the media *source* (base64 / url /
+    file / data-URI) and the per-backend ``to_*`` converters. The block keeps its
+    original wire shape on disk (a parsed Anthropic block stays an Anthropic
+    block; json.dumps round-trips it verbatim); the converters build a *new* dict
+    for a different backend when one is needed.
+    """
+
+    __slots__ = ()
+
+    # --- platform-agnostic source access -----------------------------------
+
+    @property
+    def source(self) -> dict:
+        """The nested source/image_url sub-dict (whichever this block carries)."""
+        s = self.get("source")
+        if isinstance(s, dict):
+            return s
+        iu = self.get("image_url")
+        return iu if isinstance(iu, dict) else {}
+
+    @property
+    def source_type(self) -> str:
+        """Where the media comes from: ``base64`` | ``url`` | ``file`` | ``data_uri``.
+
+        ``data_uri`` marks an OpenAI ``image_url.url`` that is a
+        ``data:<media>;base64,...`` URI (base64 payload masquerading as a URL).
+        """
+        s = self.source
+        t = s.get("type")
+        if t in ("base64", "url", "file"):
+            return t
+        url = s.get("url") or ""
+        if isinstance(url, str) and url.startswith("data:") and "base64" in url[: url.find(",")]:
+            return "data_uri"
+        if url:
+            return "url"
+        if s.get("file_id") or s.get("file_data") or s.get("data"):
+            return "file" if (s.get("file_id") or s.get("file_data")) else "base64"
+        return ""
+
+    @property
+    def media_type(self) -> str:
+        """MIME type (e.g. ``image/jpeg``). Parsed from media_type, the data-URI
+        prefix, or empty when the backend doesn't carry it (OpenAI url-only)."""
+        s = self.source
+        mt = s.get("media_type") or s.get("mime_type")
+        if mt:
+            return mt
+        url = s.get("url") or ""
+        if isinstance(url, str) and url.startswith("data:"):
+            # data:<media>;base64,...
+            semi = url.find(";")
+            return url[5:semi] if semi > 5 else ""
+        return ""
+
+    @property
+    def data(self) -> str:
+        """The base64 payload when available (base64 source or data-URI). Empty
+        for url/file sources."""
+        s = self.source
+        if s.get("type") == "base64":
+            return s.get("data") or ""
+        fd = s.get("file_data")
+        if isinstance(fd, str):
+            return fd  # OpenAI input_file file_data is base64
+        url = s.get("url") or ""
+        if isinstance(url, str) and url.startswith("data:") and "base64" in url[: url.find(",") if "," in url else 0]:
+            return url[url.find(",") + 1:] if "," in url else ""
+        return ""
+
+    @property
+    def url(self) -> str:
+        """The URL when the source is a URL (or file_id for file sources)."""
+        s = self.source
+        return s.get("url") or s.get("file_id") or ""
+
+    # --- backend converters (default: identity for the block's native shape) -
+
+    def to_anthropic(self) -> dict:
+        """Re-emit as an Anthropic Messages ``image``/``document`` block."""
+        raise NotImplementedError
+
+    def to_openai_chat(self) -> dict:
+        """Re-emit as an OpenAI chat-completions content block."""
+        raise NotImplementedError
+
+    def to_openai_responses(self) -> dict:
+        """Re-emit as an OpenAI Responses API input item."""
+        raise NotImplementedError
+
+
+def _data_uri(media_type: str, data: str) -> str:
+    """Build a ``data:<media>;base64,<data>`` URI."""
+    return f"data:{media_type or 'application/octet-stream'};base64,{data}"
+
+
+class ImageBlock(MediaBlock):
+    """An image. Accepts Anthropic ``image``, OpenAI chat ``image_url``, and
+    OpenAI Responses ``input_image`` shapes; reads them uniformly and converts
+    to any backend's image shape."""
+
+    __slots__ = ()
+
+    def to_anthropic(self) -> dict:
+        st = self.source_type
+        if st in ("base64", "data_uri"):
+            return {"type": "image", "source": {
+                "type": "base64", "media_type": self.media_type, "data": self.data}}
+        if st == "url":
+            return {"type": "image", "source": {"type": "url", "url": self.url}}
+        # file: Anthropic uses file_id under source.type=file
+        return {"type": "image", "source": {"type": "file", "file_id": self.url}}
+
+    def to_openai_chat(self) -> dict:
+        st = self.source_type
+        if st in ("base64", "data_uri"):
+            return {"type": "image_url", "image_url": {"url": _data_uri(self.media_type, self.data)}}
+        return {"type": "image_url", "image_url": {"url": self.url}}  # url or file_id-as-url
+
+    def to_openai_responses(self) -> dict:
+        st = self.source_type
+        if st in ("base64", "data_uri"):
+            return {"type": "input_image", "image_url": {"url": _data_uri(self.media_type, self.data)}}
+        if st == "file":
+            return {"type": "input_file", "file_id": self.url}
+        return {"type": "input_image", "image_url": {"url": self.url}}
+
+
+class VideoBlock(MediaBlock):
+    """A video. sglang/OpenAI-chat ``video_url`` shape; converts to url-based
+    forms on the other backends (Anthropic has no native video block — emits the
+    url as an image-shaped url block, the closest analog)."""
+
+    __slots__ = ()
+
+    @property
+    def source(self) -> dict:
+        # video nests the payload under a "video_url" key, not source/image_url
+        vu = self.get("video_url")
+        return vu if isinstance(vu, dict) else super().source
+
+    def to_anthropic(self) -> dict:
+        return {"type": "image", "source": {"type": "url", "url": self.url}}
+
+    def to_openai_chat(self) -> dict:
+        return {"type": "video_url", "video_url": {"url": self.url}}
+
+    def to_openai_responses(self) -> dict:
+        return {"type": "input_image", "image_url": {"url": self.url}}
+
+
+class AudioBlock(MediaBlock):
+    """Audio input. OpenAI Responses ``input_audio`` (``input_audio.data`` base64
+    + ``input_audio.format``) and bare ``audio`` shapes; converts to base64/url
+    on the other backends."""
+
+    __slots__ = ()
+
+    @property
+    def source(self) -> dict:
+        # input_audio nests the payload under an "input_audio" key, not source/image_url
+        ia = self.get("input_audio")
+        return ia if isinstance(ia, dict) else super().source
+
+    @property
+    def media_type(self) -> str:
+        fmt = self.source.get("format")
+        if fmt:
+            return f"audio/{fmt}"
+        return super().media_type
+
+    @property
+    def data(self) -> str:
+        d = self.source.get("data")
+        if isinstance(d, str):
+            return d
+        return super().data
+
+    def to_anthropic(self) -> dict:
+        if self.data:
+            return {"type": "image", "source": {
+                "type": "base64", "media_type": self.media_type, "data": self.data}}
+        return {"type": "image", "source": {"type": "url", "url": self.url}}
+
+    def to_openai_chat(self) -> dict:
+        # OpenAI chat has no audio block; carry base64 as a data URI under image_url.
+        if self.data:
+            return {"type": "image_url", "image_url": {"url": _data_uri(self.media_type, self.data)}}
+        return {"type": "image_url", "image_url": {"url": self.url}}
+
+    def to_openai_responses(self) -> dict:
+        return {"type": "input_audio", "input_audio": {
+            "data": self.data, "format": (self.media_type.split("/", 1)[-1] if self.media_type else "wav")}}
+
+
+class DocumentBlock(MediaBlock):
+    """A document (Anthropic ``document`` block — PDF). Carries a base64/url/file
+    source like ImageBlock but with ``type: "document"``. Other backends have no
+    document block — converters fall back to the image shape carrying the same
+    source (so the bytes survive; the downstream that can't read it omits them)."""
+
+    __slots__ = ()
+
+    def to_anthropic(self) -> dict:
+        st = self.source_type
+        if st in ("base64", "data_uri"):
+            return {"type": "document", "source": {
+                "type": "base64", "media_type": self.media_type, "data": self.data}}
+        if st == "url":
+            return {"type": "document", "source": {"type": "url", "url": self.url}}
+        return {"type": "document", "source": {"type": "file", "file_id": self.url}}
+
+    def to_openai_chat(self) -> dict:
+        st = self.source_type
+        if st in ("base64", "data_uri"):
+            return {"type": "image_url", "image_url": {"url": _data_uri(self.media_type, self.data)}}
+        return {"type": "image_url", "image_url": {"url": self.url}}
+
+    def to_openai_responses(self) -> dict:
+        if self.source_type == "file":
+            return {"type": "input_file", "file_id": self.url}
+        if self.data:
+            return {"type": "input_file", "file_data": self.data,
+                    "file": {"mime_type": self.media_type}}
+        return {"type": "input_file", "file_id": self.url}
+
+
 _BLOCK_TYPES: dict[str, type[ContentBlock]] = {
     "text": TextBlock,
     "tool_use": ToolUseBlock,
@@ -133,6 +385,15 @@ _BLOCK_TYPES: dict[str, type[ContentBlock]] = {
     "analysis": ThinkingBlock,       # likewise
     "redacted_thinking": RedactedThinkingBlock,
     "code": CodeBlock,
+    # multimodal: each maps from every backend's wire `type` to its subclass.
+    "image": ImageBlock,              # Anthropic
+    "image_url": ImageBlock,          # OpenAI chat / sglang / vLLM chat
+    "input_image": ImageBlock,        # OpenAI Responses
+    "video_url": VideoBlock,          # sglang
+    "input_audio": AudioBlock,        # OpenAI Responses
+    "audio": AudioBlock,
+    "input_file": DocumentBlock,      # OpenAI Responses file (treat as document)
+    "document": DocumentBlock,        # Anthropic PDF
 }
 
 

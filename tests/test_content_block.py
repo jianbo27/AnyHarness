@@ -28,10 +28,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from anyharness.adapters._common import (  # noqa: E402
     CodeBlock,
     ContentBlock,
+    DocumentBlock,
+    ImageBlock,
+    MediaBlock,
     RedactedThinkingBlock,
     TextBlock,
     ThinkingBlock,
     ToolUseBlock,
+    VideoBlock,
+    AudioBlock,
     block_from_dict,
 )
 
@@ -50,14 +55,16 @@ def test_factory_upgrades_each_known_type():
 
 
 def test_factory_leaves_unknown_type_as_plain_dict():
-    """image/audio/video/server_tool_use/anything-new: stay a plain dict so no
-    information is lost at the type boundary."""
-    img = {"type": "image", "source": {"data": "base64..."}}
-    out = block_from_dict(img)
+    """server_tool_use/anything-new: stay a plain dict so no information is lost
+    at the type boundary. (Known multimodal types — image/audio/video/document —
+    upgrade to their MediaBlock subclass; see the multimodal samples in
+    _BLOCK_SAMPLES.)"""
+    stu = {"type": "server_tool_use", "name": "web_search", "input": {"q": "x"}}
+    out = block_from_dict(stu)
     assert type(out) is dict
     assert not isinstance(out, ContentBlock)
     # and the data is untouched
-    assert out == img
+    assert out == stu
 
 
 def test_factory_is_idempotent():
@@ -114,13 +121,13 @@ def test_blocks_list_upgraded_at_producer_boundary():
         {"type": "thinking", "thinking": "ponder", "signature": "S"},
         {"type": "text", "text": "answer"},
         {"type": "tool_use", "id": "c", "name": "read", "input": {"path": "f"}},
-        {"type": "image", "source": {"data": "..."}},  # unknown -> stays dict
+        {"type": "image", "source": {"type": "url", "url": "https://x/i.jpg"}},  # ImageBlock
     ]
     upgraded = [block_from_dict(b) for b in raw]
     assert isinstance(upgraded[0], ThinkingBlock)
     assert isinstance(upgraded[1], TextBlock)
     assert isinstance(upgraded[2], ToolUseBlock)
-    assert type(upgraded[3]) is dict  # image preserved as plain dict, data intact
+    assert isinstance(upgraded[3], ImageBlock)
     # the list still serializes to the same JSON as the raw list
     assert json.dumps(upgraded, default=list) is not None
     assert [dict(b) for b in upgraded] == raw  # structural equality preserved
@@ -151,8 +158,19 @@ _BLOCK_SAMPLES = [
     ("analysis-alias", {"type": "analysis", "analysis": "a"}, ThinkingBlock),
     ("redacted", {"type": "redacted_thinking", "encrypted_content": "enc"}, RedactedThinkingBlock),
     ("code", {"type": "code", "code": "print(1)"}, CodeBlock),
-    ("image-unknown", {"type": "image", "source": {"data": "base64..."}}, dict),
-    ("audio-unknown", {"type": "audio", "audio": "b64"}, dict),
+    # multimodal: each backend's wire type -> its MediaBlock subclass.
+    ("image-base64", {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}, ImageBlock),
+    ("image-url", {"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}}, ImageBlock),
+    ("image-file", {"type": "image", "source": {"type": "file", "file_id": "file_123"}}, ImageBlock),
+    ("image_url-openai", {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBBB"}}, ImageBlock),
+    ("image_url-url", {"type": "image_url", "image_url": {"url": "https://x/b.jpg"}}, ImageBlock),
+    ("input_image-responses", {"type": "input_image", "image_url": {"url": "https://x/c.jpg"}}, ImageBlock),
+    ("video_url-sglang", {"type": "video_url", "video_url": {"url": "https://x/v.mp4"}}, VideoBlock),
+    ("input_audio-responses", {"type": "input_audio", "input_audio": {"data": "CCCC", "format": "wav"}}, AudioBlock),
+    ("audio-bare", {"type": "audio", "audio": "b64"}, AudioBlock),
+    ("document-pdf", {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "DDDD"}}, DocumentBlock),
+    ("input_file-responses", {"type": "input_file", "file_id": "file_456"}, DocumentBlock),
+    # genuinely unknown types stay plain dict (no information lost).
     ("server_tool_use-unknown", {"type": "server_tool_use", "name": "web"}, dict),
     ("empty-dict", {}, dict),
 ]

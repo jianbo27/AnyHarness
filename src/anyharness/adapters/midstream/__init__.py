@@ -410,6 +410,49 @@ class AdapterTokenizer:
         else:
             pass
 
+    def image_data_uris(self, messages: list[dict]) -> list[str] | None:
+        """Extract image data-URIs (``data:<mime>;base64,...``) in content order,
+        for sglang's ``image_data`` field (separate from input_ids — sglang pairs
+        each URI to the ``<|image_pad|>`` placeholder run in the prompt). Returns
+        None when there are no image blocks (so the caller omits the field).
+
+        base64 image blocks are re-encoded as JPEG (the vision encoder's format)
+        and wrapped as data URIs. URL images pass through as-is (sglang fetches).
+        """
+        from anyharness.adapters._common import block_from_dict
+        uris: list[str] = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if not isinstance(c, list):
+                continue
+            for b in c:
+                if not (isinstance(b, dict) and b.get("type") in (
+                        "image", "image_url", "input_image")):
+                    continue
+                mb = block_from_dict(b)
+                st = getattr(mb, "source_type", "")
+                if st in ("base64", "data_uri"):
+                    # re-encode to JPEG + wrap as data URI (sglang reads data: URIs;
+                    # raw base64 is misread as a file path)
+                    import io as _io, base64 as _b64
+                    try:
+                        from PIL import Image
+                        raw = _b64.b64decode(mb.data) if isinstance(mb.data, str) else mb.data
+                        pil = Image.open(_io.BytesIO(raw))
+                        if pil.mode in ("RGBA", "LA", "P"):
+                            pil = pil.convert("RGB")
+                        buf = _io.BytesIO(); pil.save(buf, format="JPEG")
+                        mt = mb.media_type or "image/jpeg"
+                        uris.append(f"data:{mt};base64," + _b64.b64encode(buf.getvalue()).decode())
+                    except Exception:
+                        if mb.data:
+                            uris.append(f"data:{mb.media_type or 'image/jpeg'};base64,{mb.data}")
+                elif st == "url":
+                    uris.append(mb.url)
+        return uris or None
+
     @staticmethod
     def _normalize_tool_call_args(messages: list[dict]) -> list[dict]:
         """Chat templates call .items() on tool_call arguments, so a JSON *string*

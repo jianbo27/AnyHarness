@@ -390,8 +390,10 @@ class SglangUpstream(_DelegatingSamplingUpstream):
         )
         if not prompt_ids:
             prompt_ids = self._a._render_prompt_for(messages, tools_schema)
+        image_data = self._a.tokenizer.image_data_uris(messages) if self._a.tokenizer is not None else None
         turn, top_k = await call_sglang_generate(
-            prompt_ids, session, body, adapter=self._a, session_id=session_id
+            prompt_ids, session, body, adapter=self._a, session_id=session_id,
+            image_data=image_data,
         )
         k = self._a.config.sglang.top_logprobs or None
         return SamplingResult(turn=turn, top_logprobs=_sglang_topk_to_typed(top_k, k or 0))
@@ -540,10 +542,18 @@ async def call_sglang_generate(
     *,
     adapter: BaseAdapter,
     session_id: str | None = None,
+    image_data: list[str] | None = None,
 ) -> TurnRecord:
     """POST one turn to sglang /generate and pack the reply into a TurnRecord.
 
     Module-level (not a method) so tests can monkeypatch it.
+
+    Multimodal: ``image_data`` (list of data-URI strings ``data:<mime>;base64,...``)
+    is forwarded to sglang's ``image_data`` field. sglang pairs each image to the
+    ``<|image_pad|>`` placeholder run(s) in ``prompt_ids`` (which the chat template
+    rendered) and runs the vision encoder. The placeholder tokens stay in
+    ``prompt_ids`` (sglang expands them) — unlike tinker/mint where image chunks
+    replace the placeholders.
     """
     logger = adapter.logger
     sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
@@ -570,6 +580,7 @@ async def call_sglang_generate(
                 "input_ids": prompt_ids,
                 "sampling_params": sp.to_sglang(),
                 "return_logprob": True,
+                **({"image_data": image_data} if image_data else {}),
                 **({"top_logprobs_num": top_logprobs_num} if top_logprobs_num > 0 else {}),
             },
             headers=headers,

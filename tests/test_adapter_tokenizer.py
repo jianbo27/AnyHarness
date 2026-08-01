@@ -134,3 +134,34 @@ def test_image_chunk_jpeg_reencode_and_expected_tokens(atok):
     # data decodes to valid JPEG bytes
     assert base64.b64decode(img["data"])[:2] == b"\xff\xd8"  # JPEG SOI marker
 
+
+
+def test_image_data_uris_for_sglang(atok):
+    """image_data_uris extracts JPEG data-URIs in content order for sglang's
+    image_data field (sglang misreads raw base64 as a file path, so the data:
+    prefix is required). URL images pass through as-is."""
+    import io, base64
+    from PIL import Image
+    pil = Image.new("RGBA", (64, 64), (255, 0, 0, 255))  # RGBA PNG -> JPEG
+    buf = io.BytesIO(); pil.save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode()
+    msgs = [{"role": "user", "content": [
+        {"type": "text", "text": "a"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+        {"type": "text", "text": "b"},
+        {"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}},
+    ]}]
+    uris = atok.image_data_uris(msgs)
+    assert uris is not None and len(uris) == 2
+    # base64 source -> JPEG data URI (re-encoded from PNG)
+    assert uris[0].startswith("data:image/")
+    assert ";base64," in uris[0]
+    assert base64.b64decode(uris[0].split(",", 1)[1])[:2] == b"\xff\xd8"  # JPEG SOI
+    # url source passes through
+    assert uris[1] == "https://x/a.jpg"
+
+
+def test_image_data_uris_none_without_images(atok):
+    """No image blocks -> None (caller omits sglang's image_data field)."""
+    assert atok.image_data_uris([{"role": "user", "content": "hi"}]) is None
+    assert atok.image_data_uris([{"role": "user", "content": [{"type": "text", "text": "x"}]}]) is None

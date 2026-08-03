@@ -265,7 +265,7 @@ class MidStreamRequest(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
-    translated: list[dict]
+    translated: list[Any]
     tools_schema: list[dict] | None
     body: dict
     prompt_ids: list[int]

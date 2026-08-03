@@ -22,6 +22,8 @@ from __future__ import annotations
 import itertools
 import json
 
+from anyharness.adapters.wire_model import WireModel
+
 # Vision-placeholder token names the chat template emits for an image block.
 # Qwen3-VL: <|vision_start|><|image_pad|>...<|vision_end|>; other VL models use
 # <image> / <|IMAGE|> / <image_pad>. Add as new templates surface. Each is a
@@ -134,12 +136,12 @@ class AdapterTokenizer:
         from anyharness.adapters.downstream.common import block_from_dict
         media: list = []
         for m in messages:
-            if not isinstance(m, dict):
+            if not isinstance(m, (dict, WireModel)):
                 continue
             c = m.get("content")
             if isinstance(c, list):
                 for b in c:
-                    if isinstance(b, dict) and b.get("type") in (
+                    if isinstance(b, (dict, WireModel)) and b.get("type") in (
                         "image", "image_url", "input_image", "video_url", "input_audio",
                         "audio", "document", "input_file"):
                         media.append(block_from_dict(b))
@@ -252,19 +254,23 @@ class AdapterTokenizer:
         """Chat templates call .items() on tool_call arguments, so a JSON *string*
         (the OpenAI wire shape some harnesses replay) breaks rendering. Normalize
         string arguments to dicts for the template; the tree is untouched."""
-        if not any(isinstance(m, dict) and m.get("tool_calls") for m in messages):
+        if not any(isinstance(m, (dict, WireModel)) and m.get("tool_calls") for m in messages):
             return messages
         renderable: list[dict] = []
         for m in messages:
-            if not (isinstance(m, dict) and isinstance(m.get("tool_calls"), list)):
+            if not (isinstance(m, (dict, WireModel)) and isinstance(m.get("tool_calls"), list)):
                 renderable.append(m)
                 continue
-            m2 = dict(m)
+            m2 = m._as_dict() if isinstance(m, WireModel) else dict(m)
             m2["tool_calls"] = []
             for tc in m["tool_calls"]:
-                tc2 = tc if isinstance(tc, dict) else tc
+                if isinstance(tc, WireModel):
+                    tc2 = tc._as_dict()
+                elif isinstance(tc, dict):
+                    tc2 = dict(tc)  # copy
+                else:
+                    tc2 = tc
                 if isinstance(tc2, dict):
-                    tc2 = dict(tc2)
                     fn = tc2.get("function")
                     if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
                         fn = dict(fn)

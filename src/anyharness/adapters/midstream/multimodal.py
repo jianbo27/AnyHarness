@@ -22,6 +22,8 @@ import io
 import json
 import math
 
+from anyharness.adapters.wire_model import WireModel
+
 _IMAGE_BLOCK_TYPES = ("image", "image_url", "input_image")
 
 
@@ -55,13 +57,13 @@ def iter_image_blocks(messages: list[dict]):
     """Yield the image MediaBlocks of ``messages`` in content order."""
     from anyharness.adapters.downstream.common import block_from_dict
     for m in messages:
-        if not isinstance(m, dict):
+        if not isinstance(m, (dict, WireModel)):
             continue
         c = m.get("content")
         if not isinstance(c, list):
             continue
         for b in c:
-            if isinstance(b, dict) and b.get("type") in _IMAGE_BLOCK_TYPES:
+            if isinstance(b, (dict, WireModel)) and b.get("type") in _IMAGE_BLOCK_TYPES:
                 yield block_from_dict(b)
 
 

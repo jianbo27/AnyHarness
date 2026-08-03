@@ -37,6 +37,7 @@ import json
 from typing import Any
 
 from .types import Sample
+from .adapters.wire_model import WireModel, to_wire
 
 
 # ===========================================================================
@@ -332,43 +333,54 @@ def _pair_tool_call_ids(messages: list[dict]) -> None:
         return f"call_{counter}"
 
     for i, m in enumerate(messages):
-        if not isinstance(m, dict) or m.get("role") != "assistant":
+        if not isinstance(m, (dict, WireModel)) or m.get("role") != "assistant":
             continue
         tcs = m.get("tool_calls")
         if not isinstance(tcs, list) or not tcs:
             continue
         # collect tool messages that follow this assistant turn, up to the next
-        # assistant turn (those belong to this call set)
-        tool_msgs: list[dict] = []
+        # assistant turn (those belong to this call set), as (index, msg) pairs
+        # so mutations write back into `messages`.
+        tool_msgs: list[tuple[int, Any]] = []
         for j in range(i + 1, len(messages)):
             nm = messages[j]
-            if not isinstance(nm, dict):
+            if not isinstance(nm, (dict, WireModel)):
                 continue
             if nm.get("role") == "assistant":
                 break
             if nm.get("role") == "tool":
-                tool_msgs.append(nm)
+                tool_msgs.append((j, nm))
 
         for k, tc in enumerate(tcs):
-            if not isinstance(tc, dict):
+            if not isinstance(tc, (dict, WireModel)):
                 continue
+            # tool_calls may be WireModel ToolCall instances (from tool_call_dict);
+            # convert to a plain dict so we can mutate the id in place, and write
+            # it back into the assistant's tool_calls list.
+            if isinstance(tc, WireModel):
+                tc = to_wire(tc)
+                tcs[k] = tc
             existing = tc.get("id")
             # reuse an existing id on the matching tool message if present
             if existing is None and k < len(tool_msgs):
-                existing = tool_msgs[k].get("tool_call_id")
+                existing = tool_msgs[k][1].get("tool_call_id")
             if existing is None:
                 existing = _next_id()
             tc["id"] = existing
             # back-fill the matching tool message (by position)
             if k < len(tool_msgs):
-                tool_msgs[k]["tool_call_id"] = existing
+                j, tm = tool_msgs[k]
+                if isinstance(tm, WireModel):
+                    tm = to_wire(tm)
+                    messages[j] = tm  # write the plain-dict copy back into messages
+                tm["tool_call_id"] = existing
                 # mirror the production converter's tool_name_by_id: set the tool
                 # message's `name` from the originating tool_call (HF/LLaMA-Factory
                 # templates that render the tool name on the result expect it).
-                fn = tc.get("function") if isinstance(tc, dict) else None
+                fn = tc.get("function")
                 tname = fn.get("name") if isinstance(fn, dict) else None
-                if tname and not tool_msgs[k].get("name"):
-                    tool_msgs[k]["name"] = tname
+                if tname and not tm.get("name"):
+                    tm["name"] = tname
 
 
 def get_trajectory_messages(

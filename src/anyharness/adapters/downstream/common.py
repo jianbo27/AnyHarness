@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Literal
 
 from aiohttp import web
+
+from anyharness.adapters.wire_model import WireModel, wire_dumps
 
 # sid_from_bearer / tool_call_dict live on this package's __init__; import them
 # lazily (used only inside function bodies below) so common.py is importable
@@ -24,22 +26,26 @@ from aiohttp import web
 
 
 
-class ContentBlock(dict):
+class ContentBlock(WireModel):
     """Base for all upstream-generated content blocks.
 
-    A ``dict`` subclass with ``__slots__ = ()`` so it round-trips through
-    ``json.dumps`` unchanged (the wire boundary is JSON — see
-    ``_render_stream``/``_parse_messages_json``), ``==`` stays plain dict
-    equality (the ``test_round_trip`` contract), and zero memory overhead.
-    Subclasses add typed read properties for the fields their block carries;
-    they never replace dict access — the wire still reads ``block["type"]``.
+    A :class:`WireModel` (pydantic v2 model + dict-shaped shim) so it serializes
+    through :func:`~anyharness.adapters.wire_model.wire_dumps` as its wire dict,
+    ``==`` stays structural dict equality (the ``test_round_trip`` contract),
+    and ``block.get("type")``/``block["k"]`` subscript access stays the canonical
+    dispatch idiom (widened to ``isinstance(b, (dict, WireModel))`` at the call
+    sites). Subclasses add typed read properties for the fields their block
+    carries; they never replace dict access — the wire still reads
+    ``block["type"]``. The wire ``type`` discriminator is readable via
+    :attr:`kind` (stable across subclasses); the body fields are kept as
+    ``extra="allow"`` extras so a block's full, heterogeneous wire shape (e.g. a
+    ``thinking`` block that may carry ``thinking``/``reasoning``/``signature``/
+    ``encrypted_content`` in any subset) round-trips byte-identical.
 
     Construction is via :func:`block_from_dict`, which upgrades a plain dict
     (from ``json.loads``) to the matching subclass, leaving unknown block types
     as plain dict so no information is lost at the type boundary.
     """
-
-    __slots__ = ()
 
     @property
     def kind(self) -> str:
@@ -50,7 +56,7 @@ class ContentBlock(dict):
 class TextBlock(ContentBlock):
     """``{"type": "text", "text": ...}``."""
 
-    __slots__ = ()
+    type: Literal["text"] = "text"
 
     @property
     def text(self) -> str:
@@ -60,7 +66,7 @@ class TextBlock(ContentBlock):
 class ToolUseBlock(ContentBlock):
     """``{"type": "tool_use", "id", "name", "input"}``."""
 
-    __slots__ = ()
+    type: Literal["tool_use"] = "tool_use"
 
     @property
     def name(self) -> str:
@@ -88,9 +94,16 @@ class ThinkingBlock(ContentBlock):
     can round-trip the full provenance — not just the plaintext summary. The
     ``summary`` field is the plaintext (for ShareGPT/SFT dump readability);
     ``signature`` and ``encrypted_content`` are the provenance tokens.
+
+    The body keys (``thinking``/``reasoning``/``summary_text``/``signature``/
+    ``encrypted_content``) are kept as ``extra="allow"`` extras so whichever
+    subset a backend emits survives a byte-identical round-trip; the read
+    properties degrade gracefully when a key is absent.
     """
 
-    __slots__ = ()
+    # `type` is the wire discriminator; reasoning/analysis alias here (the
+    # factory maps all three to ThinkingBlock). Declare the common literal.
+    type: Literal["thinking", "reasoning", "analysis"] = "thinking"
 
     @property
     def summary(self) -> str:
@@ -113,7 +126,7 @@ class RedactedThinkingBlock(ContentBlock):
     with no plaintext. Distinct from ``ThinkingBlock`` so consumers can branch
     on whether plaintext is available (``summary`` is empty here)."""
 
-    __slots__ = ()
+    type: Literal["redacted_thinking"] = "redacted_thinking"
 
     @property
     def encrypted_content(self) -> str | None:
@@ -123,7 +136,7 @@ class RedactedThinkingBlock(ContentBlock):
 class CodeBlock(ContentBlock):
     """``{"type": "code", "code": ...}`` — code content (folded as text downstream)."""
 
-    __slots__ = ()
+    type: Literal["code"] = "code"
 
     @property
     def code(self) -> str:
@@ -158,11 +171,9 @@ class MediaBlock(ContentBlock):
     Provides platform-agnostic read access to the media *source* (base64 / url /
     file / data-URI) and the per-backend ``to_*`` converters. The block keeps its
     original wire shape on disk (a parsed Anthropic block stays an Anthropic
-    block; json.dumps round-trips it verbatim); the converters build a *new* dict
+    block; wire_dumps round-trips it verbatim); the converters build a *new* dict
     for a different backend when one is needed.
     """
-
-    __slots__ = ()
 
     # --- platform-agnostic source access -----------------------------------
 
@@ -256,7 +267,7 @@ class ImageBlock(MediaBlock):
     OpenAI Responses ``input_image`` shapes; reads them uniformly and converts
     to any backend's image shape."""
 
-    __slots__ = ()
+    type: Literal["image", "image_url", "input_image"] = "image"
 
     def to_anthropic(self) -> dict:
         st = self.source_type
@@ -288,7 +299,7 @@ class VideoBlock(MediaBlock):
     forms on the other backends (Anthropic has no native video block — emits the
     url as an image-shaped url block, the closest analog)."""
 
-    __slots__ = ()
+    type: Literal["video_url"] = "video_url"
 
     @property
     def source(self) -> dict:
@@ -311,7 +322,7 @@ class AudioBlock(MediaBlock):
     + ``input_audio.format``) and bare ``audio`` shapes; converts to base64/url
     on the other backends."""
 
-    __slots__ = ()
+    type: Literal["input_audio", "audio"] = "input_audio"
 
     @property
     def source(self) -> dict:
@@ -356,7 +367,7 @@ class DocumentBlock(MediaBlock):
     document block — converters fall back to the image shape carrying the same
     source (so the bytes survive; the downstream that can't read it omits them)."""
 
-    __slots__ = ()
+    type: Literal["document", "input_file"] = "document"
 
     def to_anthropic(self) -> dict:
         st = self.source_type
@@ -411,17 +422,17 @@ def block_from_dict(d: dict) -> ContentBlock | dict:
     Idempotent: a block already upgraded (a ``ContentBlock`` subclass) returns
     unchanged (its ``type`` is re-looked-up, mapping back to the same subclass).
     """
-    if not isinstance(d, dict):
+    if not isinstance(d, (dict, WireModel)):
         return d
-    cls = _BLOCK_TYPES.get(d.get("type"))  # type: ignore[arg-type]
+    cls = _BLOCK_TYPES.get(d.get("type"))
     if cls is None:
-        return d
-    if type(d) is cls:
-        return d
-    return cls(d)
+        return d  # unknown type -> pass through unchanged (L5 identity)
+    if isinstance(d, cls):
+        return d  # already typed -> identity (L2 idempotency; model_validate copies)
+    return cls.model_validate(d)
 
 
-class ToolMessage(dict):
+class ToolMessage(WireModel):
     """A ``role:tool`` message whose ``content`` is excluded from ``==``.
 
     Claude Code reclaims tokens by blanking a large ``tool_result`` (e.g. an
@@ -431,24 +442,30 @@ class ToolMessage(dict):
     extra Sample carrying a near-duplicate conversation).
 
     This subclass compares equal regardless of ``content`` (role + tool_call_id
-    + name still must match), while ``content`` is still read by subscript and
-    ``json.dumps`` — so the SFT dump keeps the real tool result. Both the stored
-    node and the replay go through ``_translate_messages``, so both are
-    ``ToolMessage`` and compare equal. (Confirmed: only ~1/4118 real captures
-    blank tool results; assistant rewrites are already handled by
+    + name still must match), while ``content`` is still read by subscript
+    (``.get``) and serialized by :func:`~anyharness.adapters.wire_model.wire_dumps`
+    — so the SFT dump keeps the real tool result. Both the stored node and the
+    replay go through ``_translate_messages``, so both are ``ToolMessage`` and
+    compare equal. (Confirmed: only ~1/4118 real captures blank tool results;
+    assistant rewrites are already handled by
     ``_try_merge_assistant_rewrite``.)
     """
 
-    __slots__ = ()
-
     def __eq__(self, other: object) -> bool:
+        if isinstance(other, WireModel):
+            other = other._as_dict()
         if not isinstance(other, dict):
             return NotImplemented
-        return {k: v for k, v in self.items() if k != "content"} == {
+        return {k: v for k, v in self._as_dict().items() if k != "content"} == {
             k: v for k, v in other.items() if k != "content"
         }
 
-    __hash__ = None  # mutable; unhashable like dict is fine (dict already is)
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    # mutable message; unhashable like the dict it replaced.
+    __hash__ = None  # type: ignore[assignment]
 
 
 def _build_reply_parts_from_blocks(
@@ -472,7 +489,7 @@ def _build_reply_parts_from_blocks(
     manager_tcs: list[dict] = []
     has_tool_use = False
     for b in blocks:
-        if not isinstance(b, dict):
+        if not isinstance(b, (dict, WireModel)):
             continue
         bt = b.get("type")
         if bt == "text":
@@ -494,8 +511,7 @@ def _build_reply_parts_from_blocks(
             if enc:
                 encrypted_parts.append(enc)
             else:
-                import json as _json
-                text_parts.append(_json.dumps(b, ensure_ascii=False))
+                text_parts.append(wire_dumps(b, ensure_ascii=False))
         elif bt == "tool_use":
             has_tool_use = True
             from anyharness.adapters.downstream import tool_call_dict
@@ -509,9 +525,9 @@ def _build_reply_parts_from_blocks(
         else:
             # redacted_thinking / server_tool_use / unknown: preserve as JSON text
             # (production content_part_to_text falls back to json.dumps) so content
-            # is never silently dropped.
-            import json as _json
-            text_parts.append(_json.dumps(b, ensure_ascii=False))
+            # is never silently dropped. wire_dumps unwraps a WireModel block to
+            # its wire dict; a plain dict serializes unchanged.
+            text_parts.append(wire_dumps(b, ensure_ascii=False))
     manager_message: dict[str, Any] = {"role": "assistant", "content": "".join(t for t in text_parts if t)}
     if reasoning_parts:
         manager_message["reasoning_content"] = "".join(reasoning_parts)

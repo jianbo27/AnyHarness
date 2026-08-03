@@ -35,8 +35,12 @@ class Sample(BaseModel):
     # sibling, so loss aggregation averages within the rollout instead of
     # over-counting it.
     rollout_id: int | None = None
-    # prompt
-    prompt: str | list[dict[str, Any]] = ""
+    # prompt — opaque carrier: a string, or a list of hub-shape messages whose
+    # elements may be plain dicts OR WireModel wire types (ToolMessage/ToolCall/
+    # content blocks). Typed ``list[Any]`` (not ``list[dict]``) so the WireModel
+    # message shapes pass validation; the contents are validated at the wire
+    # boundary (block_from_dict / tool_call_dict), not here.
+    prompt: str | list[Any] = ""
     tokens: list[int] = []
     # response
     response: str = ""

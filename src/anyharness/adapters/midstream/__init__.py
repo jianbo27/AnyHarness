@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict
 
 import aiohttp
+from anyharness.adapters.wire_model import WireModel, to_wire, wire_dumps
 from aiohttp import web
 
 from anyharness.parsing import parse_model_output
@@ -142,18 +143,21 @@ def _stringify_tool_call_args(messages: list[dict]) -> list[dict]:
 
     The tree stores arguments as a dict (HF shape), but some OpenAI-compatible
     upstreams reject dict arguments in a replayed assistant message. This is a
-    wire-only transform for the chat upstream; the tree is untouched (dict).
+    wire-only transform for the chat upstream; the tree is untouched. The
+    messages/tool_calls may be plain dicts OR :class:`WireModel` wire types
+    (``ToolCall`` from :func:`tool_call_dict`); both are read via ``.get`` and
+    copied through :func:`to_wire`.
     """
     out: list[dict] = []
     for m in messages:
-        if not isinstance(m, dict) or m.get("role") != "assistant" or not isinstance(m.get("tool_calls"), list):
+        if not isinstance(m, (dict, WireModel)) or m.get("role") != "assistant" or not isinstance(m.get("tool_calls"), list):
             out.append(m)
             continue
-        m2 = dict(m)
+        m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
         tcs = []
         for tc in m["tool_calls"]:
-            if isinstance(tc, dict):
-                tc2 = dict(tc)
+            if isinstance(tc, (dict, WireModel)):
+                tc2 = to_wire(tc) if isinstance(tc, WireModel) else dict(tc)
                 fn = tc2.get("function")
                 if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
                     fn = dict(fn)
@@ -180,19 +184,19 @@ def _ensure_tool_call_ids(messages: list[dict]) -> list[dict]:
     counter = 0
     pending: list[str] = []  # ids emitted by the last assistant turn, awaiting tool msgs
     for m in messages:
-        if not isinstance(m, dict):
+        if not isinstance(m, (dict, WireModel)):
             out.append(m)
             continue
         role = m.get("role")
         if role == "assistant" and isinstance(m.get("tool_calls"), list):
-            m2 = dict(m)
+            m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
             tcs = []
             pending = []
             for tc in m["tool_calls"]:
-                if not isinstance(tc, dict):
+                if not isinstance(tc, (dict, WireModel)):
                     tcs.append(tc)
                     continue
-                tc2 = dict(tc)
+                tc2 = to_wire(tc) if isinstance(tc, WireModel) else dict(tc)
                 tid = tc2.get("id") or f"call_{counter}"
                 if not tc2.get("id"):
                     counter += 1
@@ -203,7 +207,7 @@ def _ensure_tool_call_ids(messages: list[dict]) -> list[dict]:
             m2["tool_calls"] = tcs
             out.append(m2)
         elif role == "tool":
-            m2 = dict(m)
+            m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
             if not m2.get("tool_call_id") and pending:
                 m2["tool_call_id"] = pending.pop(0)
             out.append(m2)
@@ -405,7 +409,7 @@ class BaseAdapter:
             try:
                 async with aiohttp.ClientSession() as sess:
                     async with sess.post(
-                        f"{url}{path}", json=payload,
+                        f"{url}{path}", json=to_wire(payload),
                         headers={"Content-Type": "application/json", **self._inbound_auth},
                     ) as r:
                         if r.status >= 400:
@@ -701,7 +705,7 @@ class BaseAdapter:
         timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
-                async with sess.post(f"{base_url}/chat/completions", json=payload, headers=headers) as resp:
+                async with sess.post(f"{base_url}/chat/completions", json=to_wire(payload), headers=headers) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
                         raise RuntimeError(f"chat upstream {resp.status}: {text[:400]}")
@@ -824,7 +828,7 @@ class BaseAdapter:
 
         timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
         async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.post(f"{base_url}/responses", json=payload, headers=headers) as resp:
+            async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
                     raise RuntimeError(f"responses upstream {resp.status}: {text[:400]}")

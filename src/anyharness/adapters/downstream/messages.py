@@ -22,6 +22,7 @@ from aiohttp import web
 from anyharness.adapters.downstream.common import ToolMessage
 from anyharness.adapters.midstream import Reply, manager_finish_reason
 from anyharness.adapters.downstream import flatten_content, tool_call_dict
+from anyharness.adapters.wire_model import WireModel, wire_dumps
 from anyharness.parsing import ParsedModelOutput
 
 
@@ -36,17 +37,17 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
     if system:
         translated.append({"role": "system", "content": flatten_content(system)})
     for m in msgs:
-        if not isinstance(m, dict):
+        if not isinstance(m, (dict, WireModel)):
             continue
         role, content = m.get("role"), m.get("content")
         if role == "user":
             blocks = content if isinstance(content, list) else [{"type": "text", "text": flatten_content(content)}]
             for b in blocks:
-                if isinstance(b, dict) and b.get("type") == "tool_result":
+                if isinstance(b, (dict, WireModel)) and b.get("type") == "tool_result":
                     # ToolMessage: content excluded from == so a blanked
                     # tool_result replay matches the stored real-content node.
                     translated.append(ToolMessage(role="tool", content=flatten_content(b.get("content"))))
-                elif isinstance(b, dict) and b.get("type") == "text":
+                elif isinstance(b, (dict, WireModel)) and b.get("type") == "text":
                     translated.append({"role": "user", "content": b.get("text", "")})
                 else:
                     translated.append({"role": "user", "content": flatten_content(b)})
@@ -54,7 +55,7 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
             texts, thinkings, sigs, encs, tcs = [], [], [], [], []
             blocks = content if isinstance(content, list) else [{"type": "text", "text": flatten_content(content)}]
             for b in blocks:
-                if not isinstance(b, dict):
+                if not isinstance(b, (dict, WireModel)):
                     continue
                 if b.get("type") == "text":
                     texts.append(b.get("text", ""))
@@ -68,8 +69,7 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
                         encs.append(enc)
                     elif b.get("type") == "redacted_thinking" and not b.get("thinking"):
                         # redacted_thinking without encrypted_content: preserve as JSON
-                        import json as _json
-                        texts.append(_json.dumps(b, ensure_ascii=False))
+                        texts.append(wire_dumps(b, ensure_ascii=False))
                 elif b.get("type") == "tool_use":
                     # drop the wire-only id; tool_call_dict keeps arguments a dict
                     tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
@@ -130,7 +130,7 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
             msgs.append({"role": role, "content": blocks})
 
     for m in translated:
-        if not isinstance(m, dict):
+        if not isinstance(m, (dict, WireModel)):
             continue
         role = m.get("role")
         if role == "system":
@@ -157,7 +157,7 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
                 blocks.append({"type": "text", "text": text})
             pending_ids = []
             for tc in (m.get("tool_calls") or []):
-                if not isinstance(tc, dict):
+                if not isinstance(tc, (dict, WireModel)):
                     continue
                 fn = tc.get("function") or {}
                 args = fn.get("arguments")
@@ -194,7 +194,7 @@ def chat_tools_to_anthropic_tools(tools_schema: list[dict] | None) -> list[dict]
         return None
     out: list[dict] = []
     for t in tools_schema:
-        if not isinstance(t, dict):
+        if not isinstance(t, (dict, WireModel)):
             continue
         fn = t.get("function") if "function" in t else t
         if not isinstance(fn, dict) or not fn.get("name"):
@@ -214,7 +214,7 @@ def _tools_to_chat_tools(anth_tools: list[dict] | None) -> list[dict] | None:
         return None
     ts: list[dict] = []
     for t in anth_tools:
-        if not isinstance(t, dict) or "name" not in t:
+        if not isinstance(t, (dict, WireModel)) or "name" not in t:
             continue
         ts.append(
             {
@@ -381,7 +381,7 @@ def _fold_mid_list_system_into_user(body_obj: dict) -> bool:
     if not isinstance(msgs, list) or not msgs:
         return False
 
-    system_idx = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "system" and i > 0]
+    system_idx = [i for i, m in enumerate(msgs) if isinstance(m, (dict, WireModel)) and m.get("role") == "system" and i > 0]
     if not system_idx:
         return False
 
@@ -406,14 +406,14 @@ def _fold_mid_list_system_into_user(body_obj: dict) -> bool:
         target = None
         for j in range(i - 1, -1, -1):
             cand = msgs[j]
-            if isinstance(cand, dict) and cand.get("role") == "user":
+            if isinstance(cand, (dict, WireModel)) and cand.get("role") == "user":
                 target = cand
                 _promote_to_list(target).append(wrapped)
                 break
         if target is None:
             for j in range(i + 1, len(msgs)):
                 cand = msgs[j]
-                if isinstance(cand, dict) and cand.get("role") == "user":
+                if isinstance(cand, (dict, WireModel)) and cand.get("role") == "user":
                     target = cand
                     _promote_to_list(target).insert(0, wrapped)
                     break

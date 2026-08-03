@@ -48,13 +48,6 @@ class EncodedTextChunk(PromptChunk):
         return cls(type="encoded_text", tokens=list(tokens))
 
     @property
-    def tokens(self) -> list[int]:  # type: ignore[assignment]
-        # Overrides the field's attribute access to always return a fresh list
-        # (parity with the old dict-subclass .get, which copied).
-        toks = self.get("tokens")
-        return list(toks) if isinstance(toks, list) else []
-
-    @property
     def length(self) -> int:
         """Number of tokens this chunk contributes to the context length."""
         return len(self.tokens)
@@ -75,24 +68,10 @@ class ImageChunk(PromptChunk):
         return cls(type="image", data=data_b64, format=fmt, expected_tokens=expected_tokens)
 
     @property
-    def data(self) -> str:  # type: ignore[assignment]
-        return self.get("data") or ""
-
-    @property
-    def format(self) -> str:  # type: ignore[assignment]
-        return self.get("format") or "jpeg"
-
-    @property
-    def expected_tokens(self) -> int | None:  # type: ignore[assignment]
-        et = self.get("expected_tokens")
-        return int(et) if isinstance(et, (int, float)) else None
-
-    @property
     def length(self) -> int:
         """Context length this image contributes (the vision encoder's token
         count for the image — ``expected_tokens``)."""
-        et = self.expected_tokens
-        return et if et is not None else 0
+        return self.expected_tokens if self.expected_tokens is not None else 0
 
 
 class ImageAssetPointerChunk(PromptChunk):
@@ -111,22 +90,8 @@ class ImageAssetPointerChunk(PromptChunk):
                    expected_tokens=expected_tokens)
 
     @property
-    def location(self) -> str:  # type: ignore[assignment]
-        return self.get("location") or ""
-
-    @property
-    def format(self) -> str:  # type: ignore[assignment]
-        return self.get("format") or "jpeg"
-
-    @property
-    def expected_tokens(self) -> int | None:  # type: ignore[assignment]
-        et = self.get("expected_tokens")
-        return int(et) if isinstance(et, (int, float)) else None
-
-    @property
     def length(self) -> int:
-        et = self.expected_tokens
-        return et if et is not None else 0
+        return self.expected_tokens if self.expected_tokens is not None else 0
 
 
 _CHUNK_TYPES: dict[str, type[PromptChunk]] = {

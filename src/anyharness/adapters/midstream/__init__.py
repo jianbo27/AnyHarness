@@ -803,7 +803,7 @@ class BaseAdapter:
                     "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}},
                 }
                 for t in tools_schema
-                if isinstance(t, dict) and t.get("function")
+                if isinstance(t, (dict, WireModel)) and t.get("function")
             ]
         sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
         payload["max_output_tokens"] = int(sp.max_tokens)
@@ -893,10 +893,10 @@ class BaseAdapter:
         """
         if not tools_schema or not blocks:
             return blocks
-        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+        if any(isinstance(b, (dict, WireModel)) and b.get("type") == "tool_use" for b in blocks):
             return blocks
         if not any(
-            isinstance(b, dict) and b.get("type") == "text" and "<tool_call>" in (b.get("text") or "")
+            isinstance(b, (dict, WireModel)) and b.get("type") == "text" and "<tool_call>" in (b.get("text") or "")
             for b in blocks
         ):
             return blocks
@@ -906,7 +906,7 @@ class BaseAdapter:
         out: list[dict] = []
         recovered = 0
         for b in blocks:
-            if not (isinstance(b, dict) and b.get("type") == "text"):
+            if not (isinstance(b, (dict, WireModel)) and b.get("type") == "text"):
                 out.append(b)
                 continue
             cleaned, tool_uses = parse_xml_tool_uses(b.get("text") or "", tools_schema)
@@ -950,7 +950,7 @@ class BaseAdapter:
         blocks = self._recover_text_tool_calls(blocks, tools_schema)
         manager_message, stop_reason = _build_reply_parts_from_blocks(blocks, finish)
         # manager_finish_reason: tool_calls if any tool_use present, else the raw finish
-        has_tool_use = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks)
+        has_tool_use = any(isinstance(b, (dict, WireModel)) and b.get("type") == "tool_use" for b in blocks)
         fr = "tool_calls" if has_tool_use else (finish or "stop")
         return Reply(manager_message=manager_message, finish_reason=fr, wire=(blocks, stop_reason))
 

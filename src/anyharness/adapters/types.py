@@ -41,8 +41,9 @@ Design notes
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict
 
 from anyharness.trajectory import TurnRecord
 from anyharness.adapters.upstream.samplingupstream.core import SamplingResult
@@ -251,8 +252,7 @@ class ResponsesDownStreamResponse(_BaseDownStreamResponse):
 # ===========================================================================
 
 
-@dataclass
-class MidStreamRequest:
+class MidStreamRequest(BaseModel):
     """Everything the upstream needs for one turn, gathered from the downstream
     translate + the request headers. Replaces the loose ``(translated,
     tools_schema, body, prompt_ids, inbound_auth, downstream_format)`` locals
@@ -262,6 +262,8 @@ class MidStreamRequest:
     + ``session``/``session_id`` so it satisfies the UpStreamRequest Protocol and
     can be handed to ``sample(req)`` whole. ``prompt_ids``/``downstream_format``
     are extras the Protocol permits (runtime_checkable never forbids extras)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     translated: list[dict]
     tools_schema: list[dict] | None
@@ -283,8 +285,7 @@ class MidStreamRequest:
         return self.translated
 
 
-@dataclass
-class MidStreamResponse:
+class MidStreamResponse(BaseModel):
     """One upstream turn's outcome as the shared pipeline consumes it.
 
     Deliberately *not* ``UpStreamResponse``: this carries exactly what
@@ -292,12 +293,18 @@ class MidStreamResponse:
     :class:`~anyharness.adapters.upstream.SamplingResult` shape — whereas
     ``UpStreamResponse`` is the per-backend output contract (ids + logprobs).
     Built from a ``SamplingResult`` via :meth:`from_result`.
+
+    The list/dict fields are ``Any``-typed so pydantic does not deep-copy the
+    caller's blocks list — :meth:`from_result` passes ``content_blocks`` by
+    reference (``mid.content_blocks is result.content_blocks``).
     """
 
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
     turn: TurnRecord
-    content_blocks: list[dict] | None = None
-    top_logprobs: list | None = None
-    usage: dict | None = None
+    content_blocks: Any = None
+    top_logprobs: Any = None
+    usage: Any = None
 
     @classmethod
     def from_result(cls, result: "SamplingResult") -> "MidStreamResponse":
@@ -451,12 +458,30 @@ class _BaseUpStreamResponse(SamplingResult):
     """Shared carrier for all upstream responses. IS-A SamplingResult (multi-
     inherit as a base per the design: SamplingResult is reused, not deleted), so
     ``turn``/``content_blocks``/``top_logprobs``/``usage`` are the inherited
-    dataclass fields and the UpStreamResponse Protocol fields
+    model fields and the UpStreamResponse Protocol fields
     ``output_ids``/``output_log_probs``/``finish_reason`` are read-only
     ``@property`` views derived off ``turn`` — never duplicated, never out of
     sync. Constructed with the SamplingResult kwargs (turn=..., content_blocks=...,
-    top_logprobs=..., usage=...); the old output_ids=/output_log_probs= kwargs are
-    rejected (they'd desync from turn)."""
+    top_logprobs=..., usage=...); the old output_ids=/output_log_probs=/
+    finish_reason= kwargs are rejected (they'd desync from turn).
+
+    Pydantic turns every non-annotated class attr into a field, so ``__init__``
+    is overridden to preserve the dataclass-era contract: the read-only view
+    names and any other unexpected kwargs raise ``TypeError`` (not pydantic's
+    ``ValidationError``), and a missing ``turn`` raises ``TypeError`` too — the
+    shapes the tests pin (``pytest.raises(TypeError)``). The read-only views
+    stay plain ``@property`` (no backing field), so they are not constructor
+    kwargs, and assignment raises ``AttributeError`` (via SamplingResult's
+    frozen ``__setattr__``)."""
+
+    # Read-only view names + the only kwargs SamplingResult accepts. Used by
+    # __init__ to reject the dataclass-rejected shapes with TypeError.
+    _READ_ONLY_PROPS: ClassVar[frozenset] = frozenset(
+        {"output_ids", "output_log_probs", "finish_reason"}
+    )
+    _VALID_KWARGS: ClassVar[frozenset] = frozenset(
+        {"turn", "content_blocks", "top_logprobs", "usage"}
+    )
 
     @property
     def output_ids(self) -> list[int]:
@@ -469,6 +494,24 @@ class _BaseUpStreamResponse(SamplingResult):
     @property
     def finish_reason(self) -> str:
         return self.turn.finish_reason
+
+    def __init__(self, /, **kwargs: Any) -> None:  # type: ignore[no-untyped-def]
+        bad = type(self)._READ_ONLY_PROPS & set(kwargs)
+        if bad:
+            raise TypeError(
+                f"{type(self).__name__}() got unexpected keyword arguments: "
+                f"{sorted(bad)} (read-only views derived off turn)"
+            )
+        extra = set(kwargs) - type(self)._VALID_KWARGS
+        if extra:
+            raise TypeError(
+                f"{type(self).__name__}() got unexpected keyword arguments: {sorted(extra)}"
+            )
+        if "turn" not in kwargs:
+            raise TypeError(
+                f"{type(self).__name__}() missing 1 required keyword argument: 'turn'"
+            )
+        super().__init__(**kwargs)
 
 
 # --- ServerUpStreamResponse: block-level, no TITO, supports encrypted thinking ---
@@ -485,19 +528,19 @@ class MessagesUpStreamResponse(ServerUpStreamResponse):
     """messages upstream output: structured content blocks (text/thinking/
     tool_use), no token ids."""
 
-    mode = "messages"
+    mode: ClassVar[str] = "messages"
 
 
 class ChatUpStreamResponse(ServerUpStreamResponse):
     """chat upstream output: re-shaped content blocks, no token ids."""
 
-    mode = "chat"
+    mode: ClassVar[str] = "chat"
 
 
 class ResponsesUpStreamResponse(ServerUpStreamResponse):
     """responses upstream output: content blocks; no token ids on this API."""
 
-    mode = "responses"
+    mode: ClassVar[str] = "responses"
 
 
 # --- SamplingUpStreamResponse: token-level, TITO + logprobs, no encrypted thinking ---
@@ -513,23 +556,23 @@ class SglangUpStreamResponse(SamplingUpStreamResponse):
     """sglang upstream output: real output_ids + logprobs (+ per-turn top-k
     carried in top_logprobs)."""
 
-    mode = "sglang-slash-generate"
+    mode: ClassVar[str] = "sglang-slash-generate"
 
 
 class MintUpStreamResponse(SamplingUpStreamResponse):
     """mint upstream output: real output_ids + logprobs."""
 
-    mode = "mint-slash-asample"
+    mode: ClassVar[str] = "mint-slash-asample"
 
 
 class TinkerUpStreamResponse(SamplingUpStreamResponse):
     """tinker (Thinking Machines) upstream output: real output_ids + logprobs.
     No output top-k (TM's asample returns only the chosen token's logprob)."""
 
-    mode = "tinker-slash-asample"
+    mode: ClassVar[str] = "tinker-slash-asample"
 
 
 class CompletionsUpStreamResponse(SamplingUpStreamResponse):
     """completions upstream output: paired token_ids + logprobs."""
 
-    mode = "vllm-slash-completions"
+    mode: ClassVar[str] = "vllm-slash-completions"

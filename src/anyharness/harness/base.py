@@ -14,15 +14,15 @@ from __future__ import annotations
 
 import abc
 import asyncio
-import dataclasses
 import logging
 import shlex
+
+from pydantic import BaseModel, ConfigDict
 
 logger = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass
-class RunConfig:
+class RunConfig(BaseModel):
     """Startup parameters for one harness run, bundled into one object.
 
     Built by ``cli.run_once`` from the config + adapter URL + session id;
@@ -30,13 +30,15 @@ class RunConfig:
     five kwargs threaded into ``Harness.run``.
     """
 
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
     workdir: str
     session_id: str
     adapter_url: str
     prompt: str
     time_budget_sec: int
     model: str
-    harness_args: list[str] = dataclasses.field(default_factory=list)
+    harness_args: list[str] = []
 
 
 

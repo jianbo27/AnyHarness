@@ -1,21 +1,29 @@
-"""The ``Sample`` dataclass, slimmed from Slime's ``slime.utils.types.Sample``.
+"""The ``Sample`` model, slimmed from Slime's ``slime.utils.types.Sample``.
 
 Only the fields and the ``Status`` enum that the trajectory layer needs are kept;
 the multimodal, top-p replay, and routed-experts machinery (and its torch /
 ``slime.utils.misc`` dependencies) is dropped because this project is text-only
 and reads from /v1/messages captures, not an SGLang rollout engine.
+
+Backed by a pydantic v2 ``BaseModel``: ``extra="allow"`` keeps the ``from_dict``
+forward-compat path (unknown keys settable as attributes) and the dump helpers'
+``setattr``-loop working; ``arbitrary_types_allowed=True`` lets
+``output_top_logprobs`` carry a ``TopkLogprobs`` instance by reference (no
+deep-copy) when SLIME_TOP_LOGPROBS is set.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
 
-@dataclass
-class Sample:
+
+class Sample(BaseModel):
     """The sample generated."""
+
+    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
     group_index: int | None = None
     index: int | None = None
@@ -28,8 +36,8 @@ class Sample:
     # over-counting it.
     rollout_id: int | None = None
     # prompt
-    prompt: str | list[dict[str, str]] = ""
-    tokens: list[int] = field(default_factory=list)
+    prompt: str | list[dict[str, Any]] = ""
+    tokens: list[int] = []
     # response
     response: str = ""
     response_length: int = 0
@@ -40,7 +48,8 @@ class Sample:
     # top-k alternative logprobs per output token: a typed TopkLogprobs (paired
     # token_ids + logprobs matrices, shape (num_tokens, k), sentinel-padded).
     # None when SLIME_TOP_LOGPROBS not set; enables nucleus-replay / offline resampling RL.
-    output_top_logprobs: "TopkLogprobs | None" = None  # type: ignore[name-defined]
+    # Any-typed so pydantic does not deep-copy the TopkLogprobs instance.
+    output_top_logprobs: Any = None
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
 
     class Status(Enum):
@@ -55,10 +64,10 @@ class Sample:
 
     status: Status = Status.PENDING
 
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = {}
 
     def to_dict(self) -> dict[str, Any]:
-        value = self.__dict__.copy()
+        value = self.model_dump()
         value["status"] = self.status.value
         return value
 
@@ -67,7 +76,7 @@ class Sample:
         data = dict(data)
         data["status"] = Sample.Status(data["status"])
 
-        field_names = set(Sample.__dataclass_fields__.keys())
+        field_names = set(Sample.model_fields.keys())
         init_data = {k: v for k, v in data.items() if k in field_names}
         sample = Sample(**init_data)
 

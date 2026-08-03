@@ -9,11 +9,12 @@ re-tokenization drift via fork/replace.
 
 from __future__ import annotations
 
-import dataclasses
 import enum
 import logging
 from collections.abc import Iterator
 from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from .types import Sample
 
@@ -47,19 +48,19 @@ MASK_LOGPROB = -99999.0
 _MASK_TOKEN_ID = 0
 
 
-@dataclasses.dataclass(frozen=True)
-class TopkLogprobs:
+class TopkLogprobs(BaseModel):
     """Per-position top-k alternative logprobs as a dense pair of rectangular
     arrays, shape ``(num_tokens, k)``. Padded with ``(0, MASK_LOGPROB)`` where the
     upstream returned fewer than k alternatives. Mirrors the Mint SDK
     ``TopkPromptLogprobs`` (list-based, not numpy, to keep AnyHarness zero-dep)."""
 
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, extra="forbid")
+
     token_ids: list[list[int]]
     logprobs: list[list[float]]
 
 
-@dataclasses.dataclass(frozen=True)
-class SampledSequence:
+class SampledSequence(BaseModel):
     """One generated sequence: structurally paired tokens and logprobs.
 
     When ``logprobs`` is not None, ``len(logprobs) == len(tokens)`` is an
@@ -68,16 +69,20 @@ class SampledSequence:
     Mirrors the Mint SDK ``SampledSequence`` (list-based).
     """
 
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, extra="forbid")
+
     tokens: list[int]
     logprobs: list[float] | None = None
     stop_reason: StopReason = "stop"
 
-    def __post_init__(self) -> None:
+    @model_validator(mode="after")
+    def _check_logprob_length(self) -> "SampledSequence":
         if self.logprobs is not None and len(self.logprobs) != len(self.tokens):
             raise ValueError(
                 f"SampledSequence: logprobs length {len(self.logprobs)} != "
                 f"tokens length {len(self.tokens)}"
             )
+        return self
 
 
 # ===========================================================================
@@ -85,36 +90,54 @@ class SampledSequence:
 # ===========================================================================
 
 
-@dataclasses.dataclass(frozen=True)
-class TurnRecord:
+class TurnRecord(BaseModel):
     """One upstream turn: the contract between an adapter and the manager.
 
     Constructed from the legacy flat fields (prompt_ids / output_ids /
-    output_log_probs / finish_reason); ``__post_init__`` derives a
-    :class:`SampledSequence` (structurally-paired tokens+logprobs, typed
-    StopReason) so consumers may read either the flat fields (compat) or
-    ``turn.sequence`` (preferred). The logprob-length invariant is enforced
-    when the sequence is built — a misaligned backend fails here, at the
-    upstream boundary, not in record_turn.
+    output_log_probs / finish_reason); ``sequence`` is a *derived view*
+    (a recomputed :class:`SampledSequence` — structurally-paired tokens+
+    logprobs, typed StopReason) so consumers may read either the flat fields
+    (compat) or ``turn.sequence`` (preferred). The logprob-length invariant is
+    enforced at construction (a misaligned backend fails here, at the upstream
+    boundary, not in record_turn) and again whenever ``sequence`` is read.
+
+    ``sequence`` is a ``@property`` (NOT a declared model field — it would
+    become a constructor kwarg, which the dataclass rejected), so it always
+    reflects the current flat fields even after ``model_copy(update=...)`` —
+    unlike a field set once in an after-validator, a property can never go
+    stale when ``output_ids``/``output_log_probs``/``finish_reason`` change.
     """
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, extra="forbid")
 
     prompt_ids: list[int]
     output_ids: list[int]
     finish_reason: str
-    output_log_probs: list[float] = dataclasses.field(default_factory=list)
+    output_log_probs: list[float] = []
     ill_formed: bool = False
-    # Derived; not part of the constructor signature. Set in __post_init__.
-    sequence: SampledSequence = dataclasses.field(init=False, default=None, repr=False)  # type: ignore[assignment]
 
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "sequence",
-            SampledSequence(
-                tokens=list(self.output_ids),
-                logprobs=list(self.output_log_probs) if self.output_log_probs else None,
-                stop_reason=to_stop_reason(self.finish_reason),
-            ),
+    @model_validator(mode="after")
+    def _check_logprob_length(self) -> "TurnRecord":
+        # Enforce the SampledSequence invariant at construction so a misaligned
+        # backend fails here, at the upstream boundary, rather than later. The
+        # same check is re-applied when ``sequence`` is read (below).
+        if self.output_log_probs and len(self.output_log_probs) != len(self.output_ids):
+            raise ValueError(
+                f"SampledSequence: logprobs length {len(self.output_log_probs)} != "
+                f"tokens length {len(self.output_ids)}"
+            )
+        return self
+
+    @property
+    def sequence(self) -> SampledSequence:
+        """The structurally-paired tokens+logprobs, typed StopReason. Recomputed
+        each read off the current flat fields so it stays correct after
+        ``model_copy(update=...)`` (a property can't go stale the way a
+        once-set field can)."""
+        return SampledSequence(
+            tokens=list(self.output_ids),
+            logprobs=list(self.output_log_probs) if self.output_log_probs else None,
+            stop_reason=to_stop_reason(self.finish_reason),
         )
 
     @classmethod

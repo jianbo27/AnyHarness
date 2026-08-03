@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
 import re
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
 
 logger = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass(frozen=True)
-class ParsedModelOutput:
+class ParsedModelOutput(BaseModel):
     """Structured view of one decoded model output."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, extra="forbid")
 
     reasoning: str
     text: str

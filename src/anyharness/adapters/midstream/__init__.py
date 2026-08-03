@@ -13,7 +13,6 @@ classes); upstream references us only under TYPE_CHECKING.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import logging
 import os
@@ -21,6 +20,8 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict
 
 import aiohttp
 from aiohttp import web
@@ -77,13 +78,14 @@ _BETA_DENYLIST: set[str] = {
     "prompt-caching-scope-2026-01-05",
     "advanced-tool-use-2025-11-20",
 }
-@dataclasses.dataclass
-class Reply:
+class Reply(BaseModel):
     """Output of an adapter's _build_reply, consumed by _run_turn.
 
     manager_message and finish_reason feed record_turn and the debug callback;
     wire is opaque to the pipeline and only the adapter's own _respond reads it.
     """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     manager_message: dict
     finish_reason: str
@@ -1243,7 +1245,7 @@ class BaseAdapter:
                 reply = self._reply_from_content_blocks(mid_resp.content_blocks, turn.finish_reason, tools_schema)
             else:
                 reply = self._build_reply(parsed, turn.finish_reason, translated, tools_schema)
-            turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
+            turn = turn.model_copy(update={"ill_formed": parsed.ill_formed})
 
             # Truthful usage: message-level backends report the upstream's own token counts
             # (server-rendered). Token-level backends (sglang/mint) leave usage None

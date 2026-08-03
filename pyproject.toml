@@ -19,6 +19,10 @@ dependencies = [
     # transformers is only needed in sglang mode (to load the HF tokenizer for
     # chat-template rendering + logprob capture). messages mode does not need
     # it; install with the `sglang` extra when capturing from sglang.
+    # pydantic backs the type system (Sample, TurnRecord, the adapter carriers).
+    # Made explicit even though litellm pulls it transitively, since the package
+    # imports it at module load time now.
+    "pydantic>=2.0",
 ]
 
 [project.optional-dependencies]

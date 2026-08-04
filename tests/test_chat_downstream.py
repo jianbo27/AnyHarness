@@ -53,10 +53,10 @@ async def _run_chat_downstream() -> list:
 
     # Save/restore env so we don't pollute other tests (UPSTREAM_MODE is global).
     _saved = {k: os.environ.get(k) for k in
-              ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY", "SLIME_CHAT_MODEL", "SLIME_SESSION_ID")}
+              ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY", "ANYHARNES_UPSTREAM_MODEL", "SLIME_SESSION_ID")}
     os.environ.update(UPSTREAM_MODE="chat",
-                      SLIME_CHAT_BASE_URL=f"http://127.0.0.1:{up_p}",
-                      SLIME_CHAT_API_KEY="test", SLIME_CHAT_MODEL="fake")
+                      ANYHARNES_UPSTREAM_URL=f"http://127.0.0.1:{up_p}",
+                      ANYHARNES_UPSTREAM_API_KEY="test", ANYHARNES_UPSTREAM_MODEL="fake")
 
     adapter = MetaAdapter(tokenizer=None, sglang_url=None)
     ad_runner = web.AppRunner(adapter.app)

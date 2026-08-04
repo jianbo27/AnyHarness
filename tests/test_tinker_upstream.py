@@ -40,19 +40,19 @@ from _fakes import FakeResp, ScriptedSession  # noqa: E402
 LIVE_TOKENS = [1311, 2331, 85103, 1046, 47427, 1010, 1293, 1603]
 LIVE_LOGPROBS = [-2.26, -4.08, -8.85, -1.2, -0.5, -3.1, -2.7, -1.9]
 
-TINKER_ENV = ("UPSTREAM_MODE", "TINKER_BASE_URL", "TINKER_API_KEY",
-              "TINKER_BASE_MODEL", "TINKER_MODEL_ID", "TINKER_LOGPROBS",
-              "TINKER_TOPK_PROMPT_LOGPROBS", "TINKER_FUTURE_TIMEOUT",
-              "MODEL_PATH", "PROMPT")
+TINKER_ENV = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY",
+              "ANYHARNES_UPSTREAM_BASE_MODEL", "ANYHARNES_UPSTREAM_MODEL_ID",
+              "ANYHARNES_LOGPROBS_PROMPT_TOPK", "ANYHARNES_LOGPROBS_OUTPUT_TOPK",
+              "ANYHARNES_UPSTREAM_TIMEOUT", "MODEL_PATH", "PROMPT")
 
 
 def _install_env(**extra) -> dict:
     saved = {k: os.environ.get(k) for k in TINKER_ENV}
     os.environ.update(
         UPSTREAM_MODE="tinker-slash-asample",
-        TINKER_BASE_URL="https://tinker.invalid/services/tinker-prod",
-        TINKER_API_KEY="tml-test-key",
-        TINKER_BASE_MODEL="nvidia/X",
+        ANYHARNES_UPSTREAM_URL="https://tinker.invalid/services/tinker-prod",
+        ANYHARNES_UPSTREAM_API_KEY="tml-test-key",
+        ANYHARNES_UPSTREAM_BASE_MODEL="nvidia/X",
         MODEL_PATH="/fake", PROMPT="probe", **extra,
     )
     return saved
@@ -177,7 +177,7 @@ def test_tinker_seq_id_increments_per_turn(monkeypatch):
 def test_tinker_asample_body_has_type_sample_and_sampling_session(monkeypatch):
     """asample body matches SDK 0.24.0: type='sample', sampling_session_id,
     seq_id, prompt_logprobs, topk_prompt_logprobs, prompt.chunks[].tokens."""
-    saved = _install_env()
+    saved = _install_env(ANYHARNES_LOGPROBS_PROMPT_TOPK="1")
     try:
         _, fake = _run_tinker(monkeypatch, SETUP, prompt_ids=[10, 20])
     finally:

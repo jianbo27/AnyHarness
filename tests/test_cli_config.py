@@ -15,12 +15,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 ALL_MODE_ENV = (
-    "UPSTREAM_MODE", "MODEL_PATH", "SLIME_SGLANG_URL", "SLIME_MESSAGES_UPSTREAM_URL",
-    "SLIME_CHAT_BASE_URL", "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS",
-    "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_LOGPROBS",
-    "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_LOGPROBS", "SLIME_COMPLETIONS_TOP_LOGPROBS",
-    "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL", "MINT_MODEL_ID",
-    "MINT_LOGPROBS", "PROMPT",
+    "UPSTREAM_MODE", "MODEL_PATH", "ANYHARNES_UPSTREAM_URL",
+    "ANYHARNES_UPSTREAM_API_KEY", "ANYHARNES_UPSTREAM_MODEL",
+    "ANYHARNES_UPSTREAM_BASE_MODEL", "ANYHARNES_UPSTREAM_MODEL_ID",
+    "ANYHARNES_LOGPROBS_OUTPUT_TOPK", "ANYHARNES_LOGPROBS_PROMPT_TOPK",
+    "ANYHARNES_CHAT_ARGS_AS_DICT", "ANYHARNES_UPSTREAM_TIMEOUT",
+    "PROMPT",
 )
 
 
@@ -60,14 +60,14 @@ def test_sglang_requires_model_path_and_url():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("sglang-slash-generate")
-    os.environ.pop("MODEL_PATH", None); os.environ.pop("SLIME_SGLANG_URL", None)
+    os.environ.pop("MODEL_PATH", None); os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
     try:
         with pytest.raises(ValueError, match="MODEL_PATH"):
             Config().validate()
         os.environ["MODEL_PATH"] = "/fake/m"
-        with pytest.raises(ValueError, match="SLIME_SGLANG_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_SGLANG_URL"] = "http://x:30000"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://x:30000"
         Config().validate()  # now OK
     finally:
         _restore(saved)
@@ -77,11 +77,11 @@ def test_messages_requires_upstream_url():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("messages")
-    os.environ.pop("SLIME_MESSAGES_UPSTREAM_URL", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
     try:
-        with pytest.raises(ValueError, match="SLIME_MESSAGES_UPSTREAM_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_MESSAGES_UPSTREAM_URL"] = "http://upstream"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://upstream"
         Config().validate()
     finally:
         _restore(saved)
@@ -91,11 +91,11 @@ def test_chat_requires_base_url():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("chat")
-    os.environ.pop("SLIME_CHAT_BASE_URL", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
     try:
-        with pytest.raises(ValueError, match="SLIME_CHAT_BASE_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_CHAT_BASE_URL"] = "http://x/v1"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://x/v1"
         Config().validate()
     finally:
         _restore(saved)
@@ -105,11 +105,11 @@ def test_chat_requires_base_url():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("chat")
-    os.environ.pop("SLIME_CHAT_BASE_URL", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
     try:
-        with pytest.raises(ValueError, match="SLIME_CHAT_BASE_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_CHAT_BASE_URL"] = "http://x/v1"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://x/v1"
         Config().validate()
     finally:
         _restore(saved)
@@ -119,13 +119,13 @@ def test_responses_requires_base_url_and_rejects_logprobs():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("responses")
-    os.environ.pop("SLIME_RESPONSES_BASE_URL", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
     try:
-        with pytest.raises(ValueError, match="SLIME_RESPONSES_BASE_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_RESPONSES_BASE_URL"] = "http://x/v1"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://x/v1"
         Config().validate()
-        os.environ["SLIME_RESPONSES_LOGPROBS"] = "1"
+        os.environ["ANYHARNES_LOGPROBS_OUTPUT_TOPK"] = "1"
         with pytest.raises(ValueError, match="responses mode cannot capture logprobs"):
             Config().validate()
     finally:
@@ -136,18 +136,18 @@ def test_mint_requires_model_path_and_url_and_model():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("mint-slash-asample")
-    os.environ.pop("MODEL_PATH", None); os.environ.pop("MINT_BASE_URL", None)
-    os.environ.pop("MINT_BASE_MODEL", None); os.environ.pop("MINT_MODEL_ID", None)
+    os.environ.pop("MODEL_PATH", None); os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_BASE_MODEL", None); os.environ.pop("ANYHARNES_UPSTREAM_MODEL_ID", None)
     try:
         with pytest.raises(ValueError, match="MODEL_PATH"):
             Config().validate()
         os.environ["MODEL_PATH"] = "/m"
-        with pytest.raises(ValueError, match="MINT_BASE_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["MINT_BASE_URL"] = "http://x"
-        with pytest.raises(ValueError, match="MINT_MODEL_ID"):
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://x"
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_MODEL_ID"):
             Config().validate()
-        os.environ["MINT_BASE_MODEL"] = "Qwen/X"
+        os.environ["ANYHARNES_UPSTREAM_BASE_MODEL"] = "Qwen/X"
         Config().validate()
     finally:
         _restore(saved)
@@ -157,11 +157,11 @@ def test_completions_requires_base_url_and_accepts_no_model():
     from anyharness.cli import Config
     saved = _saved_env()
     _set_mode("vllm-slash-completions")
-    os.environ.pop("SLIME_COMPLETIONS_BASE_URL", None); os.environ.pop("MODEL_PATH", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_URL", None); os.environ.pop("MODEL_PATH", None)
     try:
-        with pytest.raises(ValueError, match="SLIME_COMPLETIONS_BASE_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_COMPLETIONS_BASE_URL"] = "http://x:30001"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://x:30001"
         Config().validate()  # no MODEL_PATH needed
     finally:
         _restore(saved)
@@ -170,7 +170,7 @@ def test_completions_requires_base_url_and_accepts_no_model():
 def test_prompt_required():
     from anyharness.cli import Config
     saved = _saved_env()
-    _set_mode("sglang-slash-generate", MODEL_PATH="/m", SLIME_SGLANG_URL="http://x")
+    _set_mode("sglang-slash-generate", MODEL_PATH="/m", ANYHARNES_UPSTREAM_URL="http://x")
     os.environ.pop("PROMPT", None)
     try:
         with pytest.raises(ValueError, match="PROMPT"):
@@ -187,7 +187,7 @@ def test_prompt_required():
 def test_load_tokenizer_returns_none_for_messages():
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("messages", SLIME_MESSAGES_UPSTREAM_URL="http://x")
+    _set_mode("messages", ANYHARNES_UPSTREAM_URL="http://x")
     try:
         assert load_tokenizer(Config()) is None
     finally:
@@ -197,7 +197,7 @@ def test_load_tokenizer_returns_none_for_messages():
 def test_load_tokenizer_optional_for_chat_without_model_path():
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("chat", SLIME_CHAT_BASE_URL="http://x/v1")
+    _set_mode("chat", ANYHARNES_UPSTREAM_URL="http://x/v1")
     os.environ.pop("MODEL_PATH", None)
     try:
         assert load_tokenizer(Config()) is None
@@ -208,7 +208,7 @@ def test_load_tokenizer_optional_for_chat_without_model_path():
 def test_load_tokenizer_optional_for_completions_without_model_path():
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("vllm-slash-completions", SLIME_COMPLETIONS_BASE_URL="http://x")
+    _set_mode("vllm-slash-completions", ANYHARNES_UPSTREAM_URL="http://x")
     os.environ.pop("MODEL_PATH", None)
     try:
         assert load_tokenizer(Config()) is None
@@ -223,7 +223,7 @@ def test_load_tokenizer_loads_for_sglang(monkeypatch):
     pytest.importorskip("transformers")
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("sglang-slash-generate", MODEL_PATH="/fake/m", SLIME_SGLANG_URL="http://x")
+    _set_mode("sglang-slash-generate", MODEL_PATH="/fake/m", ANYHARNES_UPSTREAM_URL="http://x")
     loaded = []
     import anyharness.cli as cli
     fake_tok = object()
@@ -250,8 +250,8 @@ def test_load_tokenizer_loads_for_mint(monkeypatch):
     pytest.importorskip("transformers")
     from anyharness.cli import Config, load_tokenizer
     saved = _saved_env()
-    _set_mode("mint-slash-asample", MODEL_PATH="/fake/t", MINT_BASE_URL="http://x",
-              MINT_BASE_MODEL="Q/X")
+    _set_mode("mint-slash-asample", MODEL_PATH="/fake/t", ANYHARNES_UPSTREAM_URL="http://x",
+              ANYHARNES_UPSTREAM_BASE_MODEL="Q/X")
     import transformers
     fake_tok = object()
     class _FakeAuto:

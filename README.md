@@ -69,7 +69,7 @@ sglang mode (capture logprobs from a served model):
 ```bash
 export UPSTREAM_MODE=sglang-slash-generate
 export MODEL_PATH=Qwen/Qwen3.5-9B
-export SLIME_SGLANG_URL=http://localhost:30000
+export ANYHARNES_UPSTREAM_URL=http://localhost:30000
 export PROMPT="Fix the failing test in tests/test_foo.py"
 export OUTPUT_DIR=./out
 anyharness
@@ -80,12 +80,11 @@ cleanest path for vLLM, no chat-shape workarounds):
 
 ```bash
 export UPSTREAM_MODE=vllm-slash-completions
-export SLIME_COMPLETIONS_BASE_URL=http://localhost:30001   # vLLM OpenAI server
-export SLIME_COMPLETIONS_MODEL=qwen3-9b
-export SLIME_COMPLETIONS_LOGPROBS=1                        # capture per-token logprobs
-export SLIME_COMPLETIONS_TOP_LOGPROBS=5                    # top-k alternatives
-export MODEL_PATH=Qwen/Qwen3.5-9B                          # tokenizer (optional if
-                                                            #  the server exposes /tokenize)
+export ANYHARNES_UPSTREAM_URL=http://localhost:30001   # vLLM OpenAI server
+export ANYHARNES_UPSTREAM_MODEL=qwen3-9b
+export ANYHARNES_LOGPROBS_OUTPUT_TOPK=5                 # top-k output logprobs (0=off)
+export MODEL_PATH=Qwen/Qwen3.5-9B                       # tokenizer (optional if
+                                                         #  the server exposes /tokenize)
 export PROMPT="..."
 anyharness
 ```
@@ -94,7 +93,7 @@ messages mode (forward to an existing `/v1/messages` endpoint):
 
 ```bash
 export UPSTREAM_MODE=messages
-export SLIME_MESSAGES_UPSTREAM_URL=https://api.example.com
+export ANYHARNES_UPSTREAM_URL=https://api.example.com
 export PROMPT="..."
 anyharness
 ```
@@ -103,9 +102,9 @@ mint mode (token-in token-out against a Mint/Mint gateway):
 
 ```bash
 export UPSTREAM_MODE=mint-slash-asample
-export MINT_BASE_URL=http://your-mint-gateway:28000
-export MINT_API_KEY=...                       # sent as Bearer
-export MINT_BASE_MODEL=Qwen/Qwen3.6-35B-A3B   # or MINT_MODEL_ID=sess-xxx_0
+export ANYHARNES_UPSTREAM_URL=http://your-mint-gateway:28000
+export ANYHARNES_UPSTREAM_API_KEY=...                       # sent as Bearer
+export ANYHARNES_UPSTREAM_BASE_MODEL=Qwen/Qwen3.6-35B-A3B   # or ANYHARNES_UPSTREAM_MODEL_ID=sess-xxx_0
 export MODEL_PATH=/path/to/matching/tokenizer
 export PROMPT="..."
 anyharness
@@ -182,27 +181,23 @@ where we send token ids rather than messages. It is not implemented.
 
 ### Environment
 
+One unified `ANYHARNES_*` set (the old `SLIME_*` / `MINT_*` / `TINKER_*` names
+are **not recognized** — see the migration table below).
+
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `UPSTREAM_MODE` | `sglang-slash-generate` | `sglang-slash-generate`, `vllm-slash-completions`, `mint-slash-asample`, `chat`, `responses`, or `messages` |
-| `MODEL_PATH` | — | HF tokenizer path (required in sglang/mint; optional elsewhere) |
-| `SLIME_SGLANG_URL` | — | sglang base URL (sglang mode) |
-| `SLIME_COMPLETIONS_BASE_URL` | — | vLLM OpenAI server base URL (completions mode) |
-| `SLIME_COMPLETIONS_MODEL` | — | served model name (completions mode) |
-| `SLIME_COMPLETIONS_API_KEY` | — | Bearer token for the completions upstream |
-| `SLIME_COMPLETIONS_LOGPROBS` | `0` | `1` captures per-token logprobs |
-| `SLIME_COMPLETIONS_TOP_LOGPROBS` | `0` | top-k alternatives per position |
-| `SLIME_CHAT_BASE_URL` | — | OpenAI-compatible base URL (chat mode) |
-| `SLIME_CHAT_MODEL` | — | served model name (chat mode) |
-| `SLIME_CHAT_LOGPROBS` | `0` | `1` captures logprobs (needs vLLM `return_token_ids`) |
-| `SLIME_RESPONSES_BASE_URL` | — | Responses API base URL (responses mode) |
-| `SLIME_MESSAGES_UPSTREAM_URL` | — | upstream `/v1/messages` URL (messages mode) |
-| `MINT_BASE_URL` | — | Mint gateway base URL (mint mode) |
-| `MINT_API_KEY` | — | Bearer token for the gateway |
-| `MINT_BASE_MODEL` | — | served base model, e.g. `Qwen/Qwen3.6-35B-A3B` |
-| `MINT_MODEL_ID` | — | a specific training step instead of the base model |
-| `MINT_LOGPROBS` | `1` | `0` disables logprob capture (it also gates prompt logprobs) |
-| `MINT_FUTURE_TIMEOUT` | `900` | seconds to await `/retrieve_future` |
+| `UPSTREAM_MODE` | `sglang-slash-generate` | `sglang-slash-generate`, `vllm-slash-completions`, `mint-slash-asample`, `tinker-slash-asample`, `chat`, `responses`, or `messages` |
+| `ANYHARNES_UPSTREAM_URL` | — | upstream base URL (all modes; was `SLIME_SGLANG_URL` / `SLIME_*_BASE_URL` / `MINT_BASE_URL` / `TINKER_BASE_URL` / `SLIME_MESSAGES_UPSTREAM_URL`) |
+| `ANYHARNES_UPSTREAM_API_KEY` | — | upstream auth key (was `SLIME_*_API_KEY` / `MINT_API_KEY` / `TINKER_API_KEY`) |
+| `ANYHARNES_UPSTREAM_MODEL` | — | served model name (was `SLIME_*_MODEL` / `SLIME_MESSAGES_MODEL`) |
+| `ANYHARNES_UPSTREAM_MODEL_ID` | — | training-step model_id (mint/tinker only; was `MINT_MODEL_ID` / `TINKER_MODEL_ID`) |
+| `ANYHARNES_UPSTREAM_BASE_MODEL` | — | base model (mint/tinker; was `MINT_BASE_MODEL` / `TINKER_BASE_MODEL`) |
+| `ANYHARNES_LOGPROBS_OUTPUT_TOPK` | `0` | output-side top-k logprobs per position (`0`=off; was `SLIME_TOP_LOGPROBS` / `SLIME_*_TOP_LOGPROBS` + the `*_LOGPROBS` bool gate) |
+| `ANYHARNES_LOGPROBS_PROMPT_TOPK` | `0` | prompt-side top-k (mint/tinker asample only; `0`=off; was `MINT_TOPK_PROMPT_LOGPROBS` / `TINKER_TOPK_PROMPT_LOGPROBS` + bool gate) |
+| `ANYHARNES_UPSTREAM_TIMEOUT` | `900` | retrieve_future + aiohttp sock_read timeout, seconds (was `MINT_FUTURE_TIMEOUT` / `TINKER_FUTURE_TIMEOUT` + hardcoded 900) |
+| `ANYHARNES_CHAT_ARGS_AS_DICT` | `0` | `1` keeps chat tool-call arguments as a dict (was `SLIME_CHAT_ARGS_AS_DICT`) |
+| `ANYHARNES_STREAM_DIR` | — | streaming tree-storage dir (per-session `.stream.jsonl`); crash-safe replay/resume |
+| `MODEL_PATH` | — | HF tokenizer path (required in sglang/mint/tinker; optional elsewhere) |
 | `ADAPTER_PORT` | `18080` | port the adapter listens on |
 | `CLAUDE_MODEL` | `slime-actor` | model name advertised to the CLI |
 | `PROMPT` | — | the task prompt (required) |
@@ -211,6 +206,20 @@ where we send token ids rather than messages. It is not implemented.
 | `CLAUDE_BIN` | `claude` | path to the claude CLI |
 | `TOOL_PARSER` / `REASONING_PARSER` | — | sglang parser names |
 | `FORK_THRESHOLD_TOKENS` | — | trajectory fork threshold |
+
+**Migration** (old → new):
+
+| Old | New |
+|-----|-----|
+| `SLIME_SGLANG_URL` / `SLIME_*_BASE_URL` / `MINT_BASE_URL` / `TINKER_BASE_URL` / `SLIME_MESSAGES_UPSTREAM_URL` | `ANYHARNES_UPSTREAM_URL` |
+| `SLIME_*_API_KEY` / `MINT_API_KEY` / `TINKER_API_KEY` | `ANYHARNES_UPSTREAM_API_KEY` |
+| `SLIME_*_MODEL` / `SLIME_MESSAGES_MODEL` | `ANYHARNES_UPSTREAM_MODEL` |
+| `MINT_MODEL_ID` / `TINKER_MODEL_ID` | `ANYHARNES_UPSTREAM_MODEL_ID` |
+| `MINT_BASE_MODEL` / `TINKER_BASE_MODEL` | `ANYHARNES_UPSTREAM_BASE_MODEL` |
+| `SLIME_TOP_LOGPROBS` / `SLIME_*_TOP_LOGPROBS` (+ the `*_LOGPROBS` bool gate) | `ANYHARNES_LOGPROBS_OUTPUT_TOPK` (`0`=off, `N`=top-N) |
+| `MINT_TOPK_PROMPT_LOGPROBS` / `TINKER_TOPK_PROMPT_LOGPROBS` (+ bool gate) | `ANYHARNES_LOGPROBS_PROMPT_TOPK` (`0`=off) |
+| `MINT_FUTURE_TIMEOUT` / `TINKER_FUTURE_TIMEOUT` | `ANYHARNES_UPSTREAM_TIMEOUT` |
+| `SLIME_CHAT_ARGS_AS_DICT` | `ANYHARNES_CHAT_ARGS_AS_DICT` |
 
 ## Tests
 

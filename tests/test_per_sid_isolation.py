@@ -29,12 +29,12 @@ LIVE_LOGPROBS = [-0.1, -0.2]
 
 def _install_env(**extra):
     saved = {k: os.environ.get(k) for k in (
-        "UPSTREAM_MODE", "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL",
-        "TINKER_BASE_URL", "TINKER_BASE_MODEL",
+        "UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY", "ANYHARNES_UPSTREAM_BASE_MODEL",
+        "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_BASE_MODEL",
     )}
     os.environ.update(UPSTREAM_MODE="mint-slash-asample",
-                      MINT_BASE_URL="http://mint.test", MINT_API_KEY="tmlkey",
-                      MINT_BASE_MODEL="qwen", **extra)
+                      ANYHARNES_UPSTREAM_URL="http://mint.test", ANYHARNES_UPSTREAM_API_KEY="tmlkey",
+                      ANYHARNES_UPSTREAM_BASE_MODEL="qwen", **extra)
     return saved
 
 

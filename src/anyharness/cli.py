@@ -13,26 +13,26 @@ a single process:
 
 Upstream mode is chosen by env ``UPSTREAM_MODE``:
 * ``sglang`` (default): adapter talks to an sglang ``/generate`` with logprobs.
-  Needs ``MODEL_PATH`` (HF tokenizer) + ``SLIME_SGLANG_URL``.
+  Needs ``MODEL_PATH`` (HF tokenizer) + ``ANYHARNES_UPSTREAM_URL``.
 * ``messages``: adapter forwards to an arbitrary ``/v1/messages`` API upstream.
-  Needs ``SLIME_MESSAGES_UPSTREAM_URL``; tokenizer is None.
+  Needs ``ANYHARNES_UPSTREAM_URL``; tokenizer is None.
 * ``chat``: adapter forwards to any OpenAI-compatible endpoint via litellm.
-  Needs ``SLIME_CHAT_BASE_URL``. Message-level only (no token ids / logprobs);
+  Needs ``ANYHARNES_UPSTREAM_URL``. Message-level only (no token ids / logprobs);
   use ``vllm-slash-completions`` for token-level data.
 * ``responses``: same via the OpenAI Responses API. Needs
-  ``SLIME_RESPONSES_BASE_URL``. Cannot capture logprobs (no token ids in that API).
+  ``ANYHARNES_UPSTREAM_URL``. Cannot capture logprobs (no token ids in that API).
 * ``completions``: native token-in token-out against a vLLM (or sglang
   OpenAI-serve) ``/v1/completions`` endpoint — a text-completion path structurally
   identical to sglang's ``/generate``. The prompt goes out as a raw token-id array
   and ``choice.token_ids`` + ``logprobs.token_logprobs`` come back paired from one
-  response. Needs ``SLIME_COMPLETIONS_BASE_URL``; ``MODEL_PATH`` is optional (the
+  response. Needs ``ANYHARNES_UPSTREAM_URL``; ``MODEL_PATH`` is optional (the
   server's ``/tokenize`` can render, with a local fallback).
-  ``SLIME_COMPLETIONS_LOGPROBS=1`` + ``SLIME_COMPLETIONS_TOP_LOGPROBS=N`` capture
+  ``ANYHARNES_LOGPROBS_OUTPUT_TOPK=1`` + ``ANYHARNES_LOGPROBS_OUTPUT_TOPK=N`` capture
   per-token and top-k logprobs.
 * ``mint``: native token-in token-out against a Mint/Mint-style
   ``/api/v1/asample``; token ids and matching logprobs both come straight from
-  the server. Needs ``MODEL_PATH`` + ``MINT_BASE_URL`` and one of
-  ``MINT_MODEL_ID`` / ``MINT_BASE_MODEL``.
+  the server. Needs ``MODEL_PATH`` + ``ANYHARNES_UPSTREAM_URL`` and one of
+  ``ANYHARNES_UPSTREAM_MODEL_ID`` / ``ANYHARNES_UPSTREAM_BASE_MODEL``.
 
 The Claude Code harness runs claude directly on the local host (asyncio
 subprocess); there is no sandbox abstraction. For remote execution, run claude
@@ -65,13 +65,18 @@ class Config:
     """Run configuration, all sourced from environment variables.
 
     The single source of truth: global fields are flat attributes; per-upstream-
-    mode settings are grouped under ``self.<mode>`` (SimpleNamespace) read once at
-    construction. The adapter reads ``self.config.<mode>.*`` at request time
-    rather than re-reading ``os.environ``.
+    mode settings are an :class:`~anyharness.upstream_config.UpstreamConfig`
+    subclass under ``self.<mode>`` (built once via
+    :func:`~anyharness.upstream_config.upstream_config_for` from the unified
+    ``ANYHARNES_*`` env set). The adapter reads ``self.config.<mode>.*`` at
+    request time rather than re-reading ``os.environ``.
+
+    Breaking: the old env names (``SLIME_*`` / ``MINT_*`` / ``TINKER_*``) are
+    NOT recognized — one ``ANYHARNES_*`` set. See README for the old→new table.
     """
 
     def __init__(self) -> None:
-        from types import SimpleNamespace
+        from anyharness.upstream_config import upstream_config_for
 
         self.upstream_mode = os.environ.get("UPSTREAM_MODE", "sglang-slash-generate").strip().lower()
         if self.upstream_mode not in (
@@ -86,7 +91,6 @@ class Config:
             )
 
         self.model_path = os.environ.get("MODEL_PATH") or None
-        self.sglang_url = os.environ.get("SLIME_SGLANG_URL") or None
         self.adapter_port = int(os.environ.get("ADAPTER_PORT", "18080"))
         self.claude_model = os.environ.get("CLAUDE_MODEL", "slime-actor")
         # which harness drives the agent CLI: "claude" (default) or "pi".
@@ -115,76 +119,47 @@ class Config:
         # and can be replayed/resumed. None = in-memory only (default).
         self.stream_dir = os.environ.get("ANYHARNES_STREAM_DIR") or None
 
-        # per-mode settings, read once (values are constant within a run)
-        self.messages = SimpleNamespace(
-            upstream_url=os.environ.get("SLIME_MESSAGES_UPSTREAM_URL") or None,
-            model=os.environ.get("SLIME_MESSAGES_MODEL") or None,
-        )
-        self.chat = SimpleNamespace(
-            base_url=os.environ.get("SLIME_CHAT_BASE_URL") or None,
-            api_key=os.environ.get("SLIME_CHAT_API_KEY") or None,
-            model=os.environ.get("SLIME_CHAT_MODEL") or None,
-            args_as_dict=os.environ.get("SLIME_CHAT_ARGS_AS_DICT", "") == "1",
-        )
-        self.responses = SimpleNamespace(
-            base_url=os.environ.get("SLIME_RESPONSES_BASE_URL") or None,
-            api_key=os.environ.get("SLIME_RESPONSES_API_KEY") or None,
-            model=os.environ.get("SLIME_RESPONSES_MODEL") or None,
-            logprobs=os.environ.get("SLIME_RESPONSES_LOGPROBS") == "1",
-            top_logprobs=int(os.environ.get("SLIME_RESPONSES_TOP_LOGPROBS", "0") or "0"),
-        )
-        self.completions = SimpleNamespace(
-            base_url=os.environ.get("SLIME_COMPLETIONS_BASE_URL") or None,
-            api_key=os.environ.get("SLIME_COMPLETIONS_API_KEY") or None,
-            model=os.environ.get("SLIME_COMPLETIONS_MODEL") or None,
-            logprobs=os.environ.get("SLIME_COMPLETIONS_LOGPROBS") == "1",
-            top_logprobs=int(os.environ.get("SLIME_COMPLETIONS_TOP_LOGPROBS", "0") or "0"),
-        )
-        self.mint = SimpleNamespace(
-            base_url=os.environ.get("MINT_BASE_URL") or None,
-            api_key=os.environ.get("MINT_API_KEY") or None,
-            model_id=os.environ.get("MINT_MODEL_ID") or None,
-            base_model=os.environ.get("MINT_BASE_MODEL") or None,
-            logprobs=os.environ.get("MINT_LOGPROBS", "1") != "0",
-            topk_prompt_logprobs=int(os.environ.get("MINT_TOPK_PROMPT_LOGPROBS", "0") or "0"),
-            future_timeout=float(os.environ.get("MINT_FUTURE_TIMEOUT", "900") or "900"),
-        )
-        self.tinker = SimpleNamespace(
-            base_url=os.environ.get("TINKER_BASE_URL") or None,
-            api_key=os.environ.get("TINKER_API_KEY") or None,
-            model_id=os.environ.get("TINKER_MODEL_ID") or None,
-            base_model=os.environ.get("TINKER_BASE_MODEL") or None,
-            logprobs=os.environ.get("TINKER_LOGPROBS", "1") != "0",
-            topk_prompt_logprobs=int(os.environ.get("TINKER_TOPK_PROMPT_LOGPROBS", "0") or "0"),
-            future_timeout=float(os.environ.get("TINKER_FUTURE_TIMEOUT", "900") or "900"),
-        )
-        self.sglang = SimpleNamespace(
-            top_logprobs=int(os.environ.get("SLIME_TOP_LOGPROBS", "0") or "0"),
-        )
+        # Per-upstream-mode config: one UpstreamConfig subclass per mode, built
+        # from the unified ANYHARNES_* env set (base_url/api_key/model/
+        # retrieve_timeout/capture_output_topk/capture_prompt_topk + mint/tinker
+        # model_id/base_model + chat args_as_dict). Replaces the 7 scattered
+        # SimpleNamespace blocks + the flat ANYHARNES_UPSTREAM_URL. All seven are built
+        # (the active one is self.config.<upstream_mode>); the inactive ones are
+        # inert. Built under the short name each backend reads (cfg=self.config.mint).
+        self.sglang = upstream_config_for("sglang-slash-generate")
+        self.completions = upstream_config_for("vllm-slash-completions")
+        self.mint = upstream_config_for("mint-slash-asample")
+        self.tinker = upstream_config_for("tinker-slash-asample")
+        self.chat = upstream_config_for("chat")
+        self.responses = upstream_config_for("responses")
+        self.messages = upstream_config_for("messages")
+        # sglang's URL is also surfaced flat (adapter.sglang_url, read by the
+        # server-side tokenize path); the unified config IS the source now.
+        self.sglang_url = self.sglang.base_url or None
 
     def validate(self) -> None:
         if self.upstream_mode == "sglang-slash-generate":
             if not self.model_path:
                 raise ValueError("MODEL_PATH is required in sglang-slash-generate mode (HF tokenizer path)")
-            if not self.sglang_url:
-                raise ValueError("SLIME_SGLANG_URL is required in sglang mode")
+            if not self.sglang.base_url:
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in sglang mode")
         elif self.upstream_mode == "messages":
-            if not self.messages.upstream_url:
-                raise ValueError("SLIME_MESSAGES_UPSTREAM_URL is required in messages mode")
+            if not self.messages.base_url:
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in messages mode")
         elif self.upstream_mode == "responses":
             if not self.responses.base_url:
-                raise ValueError("SLIME_RESPONSES_BASE_URL is required in responses mode")
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in responses mode")
         elif self.upstream_mode == "mint-slash-asample":
             # mint renders the chat template locally and sends token ids, so the
             # tokenizer is as load-bearing here as in sglang mode.
             if not self.model_path:
                 raise ValueError("MODEL_PATH is required in mint-slash-asample mode (HF tokenizer path)")
             if not self.mint.base_url:
-                raise ValueError("MINT_BASE_URL is required in mint mode")
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in mint mode")
             if not (self.mint.model_id or self.mint.base_model):
                 raise ValueError(
-                    "mint mode needs MINT_MODEL_ID (a specific training step) or "
-                    "MINT_BASE_MODEL (the served base model)"
+                    "mint mode needs ANYHARNES_UPSTREAM_MODEL_ID (a specific training step) or "
+                    "ANYHARNES_UPSTREAM_BASE_MODEL (the served base model)"
                 )
         elif self.upstream_mode == "tinker-slash-asample":
             # tinker (Thinking Machines) renders the chat template locally and sends
@@ -192,27 +167,27 @@ class Config:
             if not self.model_path:
                 raise ValueError("MODEL_PATH is required in tinker-slash-asample mode (HF tokenizer path)")
             if not self.tinker.base_url:
-                raise ValueError("TINKER_BASE_URL is required in tinker mode")
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in tinker mode")
             if not self.tinker.api_key:
-                raise ValueError("TINKER_API_KEY is required in tinker mode (the tml- key)")
+                raise ValueError("ANYHARNES_UPSTREAM_API_KEY is required in tinker mode (the tml-key)")
             if not (self.tinker.model_id or self.tinker.base_model):
                 raise ValueError(
-                    "tinker mode needs TINKER_MODEL_ID (a specific training step) or "
-                    "TINKER_BASE_MODEL (the served base model)"
+                    "tinker mode needs ANYHARNES_UPSTREAM_MODEL_ID (a specific training step) or "
+                    "ANYHARNES_UPSTREAM_BASE_MODEL (the served base model)"
                 )
         elif self.upstream_mode == "vllm-slash-completions":
             if not self.completions.base_url:
-                raise ValueError("SLIME_COMPLETIONS_BASE_URL is required in vllm-slash-completions mode")
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in vllm-slash-completions mode")
         else:  # chat
             if not self.chat.base_url:
-                raise ValueError("SLIME_CHAT_BASE_URL is required in chat mode")
+                raise ValueError("ANYHARNES_UPSTREAM_URL is required in chat mode")
         # chat mode gets token ids from the upstream (vLLM return_token_ids); without
-        if self.upstream_mode == "responses" and self.responses.logprobs:
+        if self.upstream_mode == "responses" and self.responses.capture_output_topk:
             raise ValueError(
                 "responses mode cannot capture logprobs token-in-token-out: the "
                 "Responses API exposes no token ids. Use UPSTREAM_MODE=mint-slash-asample, "
                 "tinker-slash-asample, or sglang-slash-generate for token-level data, "
-                "or unset SLIME_RESPONSES_LOGPROBS"
+                "or unset ANYHARNES_LOGPROBS_OUTPUT_TOPK"
             )
         if not self.prompt:
             raise ValueError("PROMPT env var is required")
@@ -329,7 +304,7 @@ def build_adapter(cfg: Config, tokenizer: Any) -> Any:
     Adapter API (vendored by the parallel agent):
         MetaAdapter(tokenizer=, sglang_url=, tool_parser=,
                          reasoning_parser=, fork_threshold_tokens=)
-    The adapter reads ``UPSTREAM_MODE`` and ``SLIME_MESSAGES_UPSTREAM_URL`` from
+    The adapter reads ``UPSTREAM_MODE`` and ``ANYHARNES_UPSTREAM_URL`` from
     the environment itself (inside BaseAdapter.__init__ / _call_messages_upstream),
     so we pass the same kwargs in both modes — ``sglang_url`` is required by the
     signature but unused in messages mode (None is tolerated).

@@ -11,14 +11,14 @@ from anyharness.adapters import MetaAdapter  # noqa: E402
 from anyharness.adapters.upstream import Session  # noqa: E402
 from _fakes import FakeResp, HandlerSession  # noqa: E402
 
-SAVED = ("UPSTREAM_MODE", "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_MODEL",
-         "SLIME_RESPONSES_API_KEY")
+SAVED = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_MODEL",
+         "ANYHARNES_UPSTREAM_API_KEY")
 
 
 def _env(**kw):
     saved = {k: os.environ.get(k) for k in SAVED}
-    os.environ.update(UPSTREAM_MODE="responses", SLIME_RESPONSES_BASE_URL="http://x/v1",
-                      SLIME_RESPONSES_MODEL="m", SLIME_RESPONSES_API_KEY="k", **kw)
+    os.environ.update(UPSTREAM_MODE="responses", ANYHARNES_UPSTREAM_URL="http://x/v1",
+                      ANYHARNES_UPSTREAM_MODEL="m", ANYHARNES_UPSTREAM_API_KEY="k", **kw)
     return saved
 
 

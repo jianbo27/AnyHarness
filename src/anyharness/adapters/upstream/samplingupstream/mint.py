@@ -167,21 +167,24 @@ async def call_mint_sample(
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
         headers["x-api-key"] = api_key
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
 
     async with aiohttp.ClientSession(timeout=timeout) as sess:
         # create_session + create_sampling_session run only on first turn; cached
         # per sid afterwards (the upstream sampling session is per-sid).
         ssid = await _mint_get_session(sess, base, api_key, adapter._mint_state, sid_state)
         asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
+        # logprobs capture (unified cfg): capture_logprobs gates the per-position
+        # chosen-token prompt_logprobs; capture_prompt_topk is the prompt-side
+        # top-k (0 = just chosen). Was the inverted-default bool + topk_prompt_logprobs.
         payload: dict[str, Any] = {
             "num_samples": 1,
             "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
             "sampling_params": sp.to_mint(),
             "sampling_session_id": ssid,
             "seq_id": seq_id,
-            "prompt_logprobs": cfg.logprobs,
-            "topk_prompt_logprobs": int(cfg.topk_prompt_logprobs or 0) if cfg.logprobs else 0,
+            "prompt_logprobs": cfg.capture_logprobs,
+            "topk_prompt_logprobs": cfg.capture_prompt_topk if cfg.capture_logprobs else 0,
             "type": "sample",
         }
         async with sess.post(f"{base}/api/v1/asample", json=to_wire(payload), headers=asample_hdr) as r:
@@ -241,7 +244,7 @@ async def _mint_retrieve_future(
     gateway signals pending with 408, not 200). Both mean back off and retry.
     Any other >=400 status is a real error.
     """
-    poll_timeout = adapter.config.mint.future_timeout
+    poll_timeout = adapter.config.mint.retrieve_timeout
     delay, waited = 0.5, 0.0
     while True:
         async with sess.post(

@@ -119,28 +119,40 @@ class SamplingParams(BaseModel):
             sp["seed"] = self.seed
         return sp
 
-    def to_completions(self) -> dict[str, Any]:
-        """vLLM /v1/completions: max_tokens + temperature/top_p/top_k/stop."""
+    def _to_openai_like(self) -> dict[str, Any]:
+        """max_tokens + temperature/top_p/top_k/stop/seed — the OpenAI-shaped
+        payload mint/tinker/completions all accept (to_mint/to_completions are
+        byte-identical; this is the shared body)."""
         sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
         for k in ("temperature", "top_p", "top_k", "stop", "seed"):
             v = getattr(self, k)
             if v is not None:
                 sp[k] = v
         return sp
+
+    def to_completions(self) -> dict[str, Any]:
+        """vLLM /v1/completions: the OpenAI-shaped sampling payload."""
+        return self._to_openai_like()
 
     def to_mint(self) -> dict[str, Any]:
-        """Mint asample: max_tokens + the fields Mint accepts."""
-        sp: dict[str, Any] = {"max_tokens": int(self.max_tokens)}
-        for k in ("temperature", "top_p", "top_k", "stop", "seed"):
-            v = getattr(self, k)
-            if v is not None:
-                sp[k] = v
-        return sp
+        """Mint asample SamplingParams: the OpenAI-shaped payload (the TM/Mint
+        gateway accepts the same fields). ``to_tinker`` was this verbatim —
+        dropped; tinker now calls ``to_mint`` directly."""
+        return self._to_openai_like()
 
-    def to_tinker(self) -> dict[str, Any]:
-        """Tinker asample SamplingParams: same shape as to_mint (the TM gateway
-        accepts the same SamplingParams fields as Mint)."""
-        return self.to_mint()
+    def to_chat(self) -> dict[str, Any]:
+        """OpenAI /v1/chat/completions sampling: the OpenAI-shaped payload +
+        forward seed (was silently dropped before — chat hand-forwarded only
+        up to ``stop``). max_tokens stays ``max_tokens`` (chat wire name)."""
+        return self._to_openai_like()
+
+    def to_responses(self) -> dict[str, Any]:
+        """OpenAI /v1/responses sampling: same as chat but max_tokens is renamed
+        to ``max_output_tokens`` (the Responses API name). Forwards seed (was
+        dropped)."""
+        sp = self._to_openai_like()
+        sp["max_output_tokens"] = sp.pop("max_tokens")
+        return sp
 
     @classmethod
     def for_turn(

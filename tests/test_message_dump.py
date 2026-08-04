@@ -306,7 +306,7 @@ def test_finish_session_messages_mode_dumps_message_samples():
     from anyharness.adapters import MetaAdapter
 
     os.environ["UPSTREAM_MODE"] = "messages"
-    os.environ.setdefault("SLIME_MESSAGES_UPSTREAM_URL", "http://127.0.0.1:9")
+    os.environ.setdefault("ANYHARNES_UPSTREAM_URL", "http://127.0.0.1:9")
     try:
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         assert adapter.upstream_mode == "messages"

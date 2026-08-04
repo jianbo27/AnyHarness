@@ -23,28 +23,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from _fakes import FakeResp, HandlerSession  # noqa: E402
 from anyharness.adapters.upstream import Session  # noqa: E402
 
-CHAT_ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
-            "SLIME_CHAT_MODEL", "SLIME_CHAT_LOGPROBS", "SLIME_CHAT_TOP_LOGPROBS",
-            "SLIME_MESSAGES_UPSTREAM_URL", "ANTHROPIC_API_KEY",
-            "SLIME_RESPONSES_BASE_URL", "SLIME_RESPONSES_API_KEY",
-            "SLIME_RESPONSES_MODEL", "SLIME_RESPONSES_LOGPROBS",
-            "SLIME_SGLANG_URL", "SLIME_SESSION_ID")
+CHAT_ENV = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY",
+            "ANYHARNES_UPSTREAM_MODEL", "SLIME_CHAT_LOGPROBS", "SLIME_CHAT_TOP_LOGPROBS",
+            "ANYHARNES_UPSTREAM_URL", "ANTHROPIC_API_KEY",
+            "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY",
+            "ANYHARNES_UPSTREAM_MODEL", "ANYHARNES_LOGPROBS_OUTPUT_TOPK",
+            "ANYHARNES_UPSTREAM_URL", "SLIME_SESSION_ID")
 
 
 def _env(mode, **kw):
     saved = {k: os.environ.get(k) for k in CHAT_ENV}
     base = {"UPSTREAM_MODE": mode, "SLIME_SESSION_ID": "u"}
     if mode == "chat":
-        base.update(SLIME_CHAT_BASE_URL="http://127.0.0.1:1/v1", SLIME_CHAT_API_KEY="t",
-                    SLIME_CHAT_MODEL="m")
+        base.update(ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1/v1", ANYHARNES_UPSTREAM_API_KEY="t",
+                    ANYHARNES_UPSTREAM_MODEL="m")
     elif mode == "messages":
-        base.update(SLIME_MESSAGES_UPSTREAM_URL="http://127.0.0.1:1",
+        base.update(ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1",
                     ANTHROPIC_API_KEY="t")
     elif mode == "responses":
-        base.update(SLIME_RESPONSES_BASE_URL="http://127.0.0.1:1",
-                    SLIME_RESPONSES_API_KEY="t", SLIME_RESPONSES_MODEL="m")
+        base.update(ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1",
+                    ANYHARNES_UPSTREAM_API_KEY="t", ANYHARNES_UPSTREAM_MODEL="m")
     elif mode == "sglang-slash-generate":
-        base.update(SLIME_SGLANG_URL="http://127.0.0.1:1")
+        base.update(ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1")
     base.update(kw)
     os.environ.update(**base)
     return saved
@@ -110,8 +110,8 @@ def test_token_level_is_sampling_upstream():
         assert isinstance(a.upstream, __import__("anyharness.adapters.upstream", fromlist=["SamplingUpstream"]).SamplingUpstream)
     finally:
         _restore(saved)
-    saved = _env("mint-slash-asample", MINT_BASE_URL="http://127.0.0.1:1",
-                 MINT_BASE_MODEL="m", MODEL_PATH="m")
+    saved = _env("mint-slash-asample", ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1",
+                 ANYHARNES_UPSTREAM_BASE_MODEL="m", MODEL_PATH="m")
     try:
         a = MetaAdapter(tokenizer=None, sglang_url=None)
         assert isinstance(a.upstream, __import__("anyharness.adapters.upstream", fromlist=["SamplingUpstream"]).SamplingUpstream)

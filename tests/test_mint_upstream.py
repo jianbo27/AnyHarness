@@ -42,15 +42,15 @@ LIVE_TOKENS = [198, 71093, 12305, 198, 2, 257, 653, 257, 653, 257, 653, 257, 653
 LIVE_LOGPROBS = [-1.9855, -3.0521, -1.1766, -0.0031, -2.1309, -3.0902, -2.7960, -2.5778,
                  -1.3289, -1.0616, -1.0152, -0.6392, -0.9024, -0.4210, -0.6943, -0.3957]
 
-MINT_ENV = ("UPSTREAM_MODE", "MINT_BASE_URL", "MINT_API_KEY", "MINT_BASE_MODEL",
-            "MINT_MODEL_ID", "MINT_PROMPT_LOGPROBS", "MINT_TOPK_PROMPT_LOGPROBS",
-            "MINT_LOGPROBS", "MODEL_PATH", "PROMPT")
+MINT_ENV = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY", "ANYHARNES_UPSTREAM_BASE_MODEL",
+            "ANYHARNES_UPSTREAM_MODEL_ID", "ANYHARNES_LOGPROBS_PROMPT_TOPK", "ANYHARNES_LOGPROBS_OUTPUT_TOPK",
+            "MODEL_PATH", "PROMPT")
 
 
 def _install_env(**extra) -> dict:
     saved = {k: os.environ.get(k) for k in MINT_ENV}
-    os.environ.update(UPSTREAM_MODE="mint-slash-asample", MINT_BASE_URL="http://mint.invalid:28000",
-                      MINT_API_KEY="test-key", MINT_BASE_MODEL="Qwen/Qwen3.6-35B-A3B",
+    os.environ.update(UPSTREAM_MODE="mint-slash-asample", ANYHARNES_UPSTREAM_URL="http://mint.invalid:28000",
+                      ANYHARNES_UPSTREAM_API_KEY="test-key", ANYHARNES_UPSTREAM_BASE_MODEL="Qwen/Qwen3.6-35B-A3B",
                       MODEL_PATH="/fake", PROMPT="probe", **extra)
     return saved
 
@@ -160,9 +160,9 @@ def test_mint_asample_carries_backpressure_header(monkeypatch):
 
 
 def test_mint_model_id_takes_precedence(monkeypatch):
-    """MINT_MODEL_ID selects a training step; it goes to create_sampling_session
+    """ANYHARNES_UPSTREAM_MODEL_ID selects a training step; it goes to create_sampling_session
     (not the asample body — asample carries sampling_session_id, not model_id)."""
-    saved = _install_env(MINT_MODEL_ID="sess-21e8b59b_0")
+    saved = _install_env(ANYHARNES_UPSTREAM_MODEL_ID="sess-21e8b59b_0")
     try:
         _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
     finally:
@@ -175,25 +175,27 @@ def test_mint_model_id_takes_precedence(monkeypatch):
     assert "base_model" not in _asample_body(fake)
 
 
-def test_mint_requests_logprobs_by_default(monkeypatch):
-    """prompt_logprobs defaults on (it also gates the sampled logprobs)."""
+def test_mint_logprobs_off_by_default(monkeypatch):
+    """Logprobs capture defaults OFF (unified cfg: topk=0 = off). prompt_logprobs
+    is False when neither capture_output_topk nor capture_prompt_topk is set."""
     saved = _install_env()
-    os.environ.pop("MINT_LOGPROBS", None)
-    try:
-        _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
-    finally:
-        _restore_env(saved)
-    assert _asample_body(fake)["prompt_logprobs"] is True
-
-
-def test_mint_logprobs_can_be_disabled(monkeypatch):
-    """MINT_LOGPROBS=0 opts out for message-level-only runs."""
-    saved = _install_env(MINT_LOGPROBS="0")
     try:
         _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
     finally:
         _restore_env(saved)
     assert _asample_body(fake)["prompt_logprobs"] is False
+
+
+def test_mint_logprobs_enabled_via_prompt_topk(monkeypatch):
+    """ANYHARNES_LOGPROBS_PROMPT_TOPK>0 turns on prompt_logprobs capture."""
+    saved = _install_env(ANYHARNES_LOGPROBS_PROMPT_TOPK="1")
+    try:
+        _, _, fake = _run_mint(monkeypatch, SETUP, prompt_ids=[1])
+    finally:
+        _restore_env(saved)
+    body = _asample_body(fake)
+    assert body["prompt_logprobs"] is True
+    assert body["topk_prompt_logprobs"] == 1
 
 
 def test_mint_survives_record_turn(monkeypatch):
@@ -298,13 +300,13 @@ def test_mint_sampling_params_translated(monkeypatch):
 
 
 def test_cli_mint_mode_requires_model_path_and_url():
-    """mint renders locally, so MODEL_PATH and MINT_BASE_URL are both required."""
+    """mint renders locally, so MODEL_PATH and ANYHARNES_UPSTREAM_URL are both required."""
     from anyharness.cli import Config
 
     saved = {k: os.environ.get(k) for k in MINT_ENV}
     os.environ.update(UPSTREAM_MODE="mint-slash-asample", PROMPT="do a thing",
-                      MINT_BASE_URL="http://mint.invalid:28000",
-                      MINT_BASE_MODEL="Qwen/Qwen3.6-35B-A3B")
+                      ANYHARNES_UPSTREAM_URL="http://mint.invalid:28000",
+                      ANYHARNES_UPSTREAM_BASE_MODEL="Qwen/Qwen3.6-35B-A3B")
     os.environ.pop("MODEL_PATH", None)
     try:
         with pytest.raises(ValueError, match="MODEL_PATH"):

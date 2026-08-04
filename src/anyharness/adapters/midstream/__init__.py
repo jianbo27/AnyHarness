@@ -249,7 +249,6 @@ class BaseAdapter:
         export_callback: Callable[[str, list], None] | None = None,
     ) -> None:
         self.tokenizer = AdapterTokenizer(tokenizer) if tokenizer is not None else tokenizer
-        self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
         # The single source of truth for all run settings. Defaults to a Config()
         # built from the current env so direct construction (tests, probes) works
         # without passing one; the CLI passes the validated Config it built.
@@ -257,6 +256,12 @@ class BaseAdapter:
             from anyharness.cli import Config
             config = Config()
         self.config = config
+        # sglang's URL: prefer the explicit ctor arg (tests/probes), else the
+        # unified config (ANYHARNES_UPSTREAM_URL). self.sglang_url is read by
+        # _tokenize_messages_server (sglang server-side tokenize). Other backends
+        # read cfg.base_url directly at call time.
+        sglang_cfg_url = self.config.sglang.base_url or ""
+        self.sglang_url = (sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url) or sglang_cfg_url or None
         # upstream backend: "sglang-slash-generate" (default) POSTs /generate with return_logprob;
         # "messages" forwards the raw /v1/messages body to an arbitrary messages API.
         mode = config.upstream_mode
@@ -355,19 +360,21 @@ class BaseAdapter:
             return ResponsesUpstream(self)
         if mode == "mint-slash-asample":
             # Adapter-level config (model_id/base_model — read-only, shared across
-            # sessions). sampling_session_id + seq_id live per-sid in
-            # _mint_sessions (the upstream sampling session holds state across
-            # turns, so concurrent sessions MUST be isolated).
-            self._mint_state = {"model_id": self.config.mint.model_id or "",
-                                "base_model": self.config.mint.base_model or ""}
+            # sessions). sampling_session_id + seq_id live per-sid in the registry
+            # (the upstream sampling session holds state across turns, so concurrent
+            # sessions MUST be isolated).
+            mc = self.config.mint
+            self._mint_state = {"model_id": mc.model_id or "",
+                                "base_model": mc.base_model or ""}
             self._mint_lock = asyncio.Lock()  # guards per-sid dict growth (unused now)
             return MintUpstream(self)
         if mode == "tinker-slash-asample":
-            # Adapter-level: base_model (read-only) + JWT (api-key-scoped, has TTL,
-            # safe to share across sids). sampling_session_id + seq_id live per-sid
-            # in the registry (upstream sampling session holds cross-turn state).
-            self._tinker_state = {"base_model": self.config.tinker.base_model
-                                  or self.config.tinker.model_id or ""}
+            # Adapter-level: model_id/base_model (read-only) + JWT (api-key-scoped,
+            # has TTL, safe to share across sids). sampling_session_id + seq_id live
+            # per-sid in the registry (upstream sampling session holds cross-turn state).
+            tc = self.config.tinker
+            self._tinker_state = {"model_id": tc.model_id or "",
+                                  "base_model": tc.base_model or tc.model_id or ""}
             self._tinker_lock = asyncio.Lock()
             # Adapter-level lock guarding the JWT fetch (api-key-scoped, shared
             # across sids) against a concurrent first-turn race.
@@ -404,7 +411,7 @@ class BaseAdapter:
                                         add_generation_prompt=True)
 
     def _completions_url(self) -> str:
-        """The base URL for the completions upstream (SLIME_COMPLETIONS_BASE_URL),
+        """The base URL for the completions upstream (ANYHARNES_UPSTREAM_URL),
         normalized like sglang_url. Empty string when unset (falsy, so
         _tokenize_messages_server falls back to local render)."""
         url = self.config.completions.base_url or ""
@@ -568,10 +575,10 @@ class BaseAdapter:
         (acceptable for message-level SFT).
         """
         logger = self.logger
-        upstream = (self.config.messages.upstream_url or "").strip()
+        upstream = (self.config.messages.base_url or "").strip()
         if not upstream:
             raise RuntimeError(
-                "UPSTREAM_MODE=messages requires SLIME_MESSAGES_UPSTREAM_URL to be set"
+                "UPSTREAM_MODE=messages requires ANYHARNES_UPSTREAM_URL to be set"
             )
         upstream = upstream.rstrip("/")
 
@@ -595,7 +602,7 @@ class BaseAdapter:
             thinking["display"] = "summarized"
         elif fwd_body.get("thinking") is None and isinstance(fwd_body.get("messages"), list):
             fwd_body["thinking"] = {"type": "adaptive", "display": "summarized"}
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=self.config.messages.retrieve_timeout)
         finish_reason = "stop"
         text = ""
         usage_out = 0
@@ -692,7 +699,7 @@ class BaseAdapter:
         (no token ids / logprobs); use ``vllm-slash-completions`` /
         ``sglang-slash-generate`` / ``mint-slash-asample`` for token-level data.
 
-        Env: ``SLIME_CHAT_BASE_URL``, ``SLIME_CHAT_API_KEY``, ``SLIME_CHAT_MODEL``
+        Env: ``ANYHARNES_UPSTREAM_URL``, ``ANYHARNES_UPSTREAM_API_KEY``, ``ANYHARNES_UPSTREAM_MODEL``
         (e.g. an OpenAI-compatible gateway). Auth from the inbound request
         (Authorization/x-api-key) is forwarded via ``api_key`` when no explicit
         key is set, so a client's own credential reaches the upstream.
@@ -711,7 +718,7 @@ class BaseAdapter:
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
         if not base_url:
-            raise RuntimeError("UPSTREAM_MODE=chat requires SLIME_CHAT_BASE_URL")
+            raise RuntimeError("UPSTREAM_MODE=chat requires ANYHARNES_UPSTREAM_URL")
 
         args_as_dict = cfg.args_as_dict
         wire_messages = translated if args_as_dict else _stringify_tool_call_args(translated)
@@ -723,16 +730,12 @@ class BaseAdapter:
         }
         if tools_schema:
             payload["tools"] = tools_schema
+        # to_chat forwards temperature/top_p/top_k/stop/seed (seed was silently
+        # dropped before — the hand-forward stopped at stop). chat has no
+        # prompt_ids (message-level), so from_body (not for_turn) is right; the
+        # context-budget clamp only applies to the TITO backends.
         sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
-        payload["max_tokens"] = int(sp.max_tokens)
-        if sp.temperature is not None:
-            payload["temperature"] = sp.temperature
-        if sp.top_p is not None:
-            payload["top_p"] = sp.top_p
-        if sp.top_k is not None:
-            payload["top_k"] = sp.top_k
-        if sp.stop is not None:
-            payload["stop"] = sp.stop
+        payload.update(sp.to_chat())
 
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -740,7 +743,7 @@ class BaseAdapter:
         extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
                 async with sess.post(f"{base_url}/chat/completions", json=to_wire(payload), headers=headers) as resp:
@@ -797,10 +800,10 @@ class BaseAdapter:
         to Anthropic content blocks, and logprobs are extracted from
         output_text.logprobs.
 
-        Env: ``SLIME_RESPONSES_BASE_URL``, ``SLIME_RESPONSES_API_KEY``,
-        ``SLIME_RESPONSES_MODEL``. ``SLIME_RESPONSES_LOGPROBS=1`` enables
+        Env: ``ANYHARNES_UPSTREAM_URL``, ``ANYHARNES_UPSTREAM_API_KEY``,
+        ``ANYHARNES_UPSTREAM_MODEL``. ``ANYHARNES_LOGPROBS_OUTPUT_TOPK=1`` enables
         ``include=["message.output_text.logprobs"]``;
-        ``SLIME_RESPONSES_TOP_LOGPROBS=N`` sets top-k.
+        ``ANYHARNES_LOGPROBS_OUTPUT_TOPK=N`` sets top-k.
         """
         from anyharness.adapters.downstream.responses import responses_output_to_blocks
 
@@ -812,17 +815,18 @@ class BaseAdapter:
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:]
         if not base_url:
-            raise RuntimeError("UPSTREAM_MODE=responses requires SLIME_RESPONSES_BASE_URL")
+            raise RuntimeError("UPSTREAM_MODE=responses requires ANYHARNES_UPSTREAM_URL")
         base_url = base_url.rstrip("/")
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
 
         # Responses API uses `input` (messages or string) instead of `messages`.
+        # Output top-k logprobs (unified cfg): capture_output_topk=0 means off; N
+        # means top-N per position (was ANYHARNES_LOGPROBS_OUTPUT_TOPK bool + TOP int).
         include = []
-        want_logprobs = cfg.logprobs
-        if want_logprobs:
+        top_k = cfg.capture_output_topk
+        if top_k > 0:
             include.append("message.output_text.logprobs")
-        top_k = cfg.top_logprobs
 
         payload: dict[str, Any] = {
             "model": model,
@@ -843,16 +847,10 @@ class BaseAdapter:
                 for t in tools_schema
                 if isinstance(t, (dict, WireModel)) and t.get("function")
             ]
+        # to_responses forwards temperature/top_p/top_k/stop/seed (seed was dropped
+        # before) + renames max_tokens -> max_output_tokens (Responses API name).
         sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
-        payload["max_output_tokens"] = int(sp.max_tokens)
-        if sp.temperature is not None:
-            payload["temperature"] = sp.temperature
-        if sp.top_p is not None:
-            payload["top_p"] = sp.top_p
-        if sp.top_k is not None:
-            payload["top_k"] = sp.top_k
-        if sp.stop is not None:
-            payload["stop"] = sp.stop
+        payload.update(sp.to_responses())
         if include:
             payload["include"] = include
         if top_k > 0:
@@ -864,7 +862,7 @@ class BaseAdapter:
         extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
         async with aiohttp.ClientSession(timeout=timeout) as sess:
             async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
                 if resp.status >= 400:
@@ -886,7 +884,7 @@ class BaseAdapter:
 
         # extract logprobs from output_text.logprobs (if requested)
         output_log_probs: list[float] = []
-        if want_logprobs:
+        if top_k > 0:
             try:
                 for item in getattr(response, "output", []) or []:
                     for content in getattr(item, "content", []) or []:

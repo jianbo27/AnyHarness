@@ -82,7 +82,7 @@ class SglangUpstream(_DelegatingSamplingUpstream):
             prompt_ids, session, body, adapter=self._a, session_id=session_id,
             image_data=image_data,
         )
-        k = self._a.config.sglang.top_logprobs or None
+        k = self._a.config.sglang.capture_output_topk or None
         from anyharness.adapters.types import SglangUpStreamResponse
         return SglangUpStreamResponse(turn=turn, top_logprobs=_sglang_topk_to_typed(top_k, k or 0))
 
@@ -116,14 +116,17 @@ async def call_sglang_generate(
         )
         return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
 
-    sglang_url = adapter.sglang_url
+    cfg = adapter.config.sglang
+    sglang_url = (cfg.base_url or "").rstrip("/")
     rid = uuid.uuid4().hex
-    headers = {"X-SMG-Routing-Key": session_id} if session_id and session_id != "default" else None
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
-    # top-k logprobs: SLIME_TOP_LOGPROBS=N requests the top-N alternative tokens
-    # per position from sglang (output_top_logprobs in meta_info). Read from the
-    # centralized config (read once at construction), not per request.
-    top_logprobs_num = adapter.config.sglang.top_logprobs
+    # session_id is always a real sid now (anon-<uuid> fallback, never "default"),
+    # so the routing key always routes — drop the old "!= default" special-case.
+    headers = {"X-SMG-Routing-Key": session_id} if session_id else None
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
+    # output top-k logprobs: ANYHARNES_LOGPROBS_OUTPUT_TOPK=N requests the top-N
+    # alternative tokens per output position from sglang (output_top_logprobs in
+    # meta_info). Read from the unified config (was SLIME_TOP_LOGPROBS).
+    top_logprobs_num = cfg.capture_output_topk
     try:
         async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
             f"{sglang_url}/generate",

@@ -144,10 +144,18 @@ async def _tinker_get_sampling_session(
             raise RuntimeError(f"tinker create_session {r.status}: {(await r.text())[:300]}")
         session_id = (await r.json(content_type=None))["session_id"]
     # 4. create_sampling_session -> sampling_session_id (<session_id>:sample:<seq>)
-    async with sess.post(f"{base}/create_sampling_session", json={
+    # model_id (training step) wins when set; else base_model (served base).
+    # Mirrors mint's _mint_get_session — fixes the old tinker path that only ever
+    # sent base_model (the cfg carried model_id but never used it).
+    css_body: dict[str, Any] = {
         "session_id": session_id, "sampling_session_seq_id": 0,
-        "base_model": cfg_state["base_model"], "type": "create_sampling_session"},
-        headers=jwt_hdr) as r:
+        "type": "create_sampling_session",
+    }
+    if cfg_state.get("model_id"):
+        css_body["model_id"] = cfg_state["model_id"]
+    else:
+        css_body["base_model"] = cfg_state.get("base_model") or ""
+    async with sess.post(f"{base}/create_sampling_session", json=css_body, headers=jwt_hdr) as r:
         if r.status >= 400:
             raise RuntimeError(f"tinker create_sampling_session {r.status}: {(await r.text())[:300]}")
         ssid = (await r.json(content_type=None))["sampling_session_id"]
@@ -198,7 +206,7 @@ async def call_tinker_sample(
         seq_id = sid_state.get("seq_id", 0)
         sid_state["seq_id"] = seq_id + 1
 
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
     async with aiohttp.ClientSession(timeout=timeout) as sess:
         # JWT: adapter-level (shared across sids), fetched on first/stale, guarded
         # by the adapter-level lock so concurrent first-turns don't double-fetch.
@@ -212,14 +220,17 @@ async def call_tinker_sample(
                "x-tinker-sampling-backpressure": "1",
                "x-idempotency-key": f"stainless-python-retry-{uuid.uuid4().hex}",
                "x-stainless-retry-count": "0", "x-stainless-read-timeout": "60"}
+        # logprobs capture (unified cfg): capture_logprobs gates the per-position
+        # chosen-token prompt_logprobs; capture_prompt_topk is the prompt-side
+        # top-k. Was the inverted-default bool + topk_prompt_logprobs.
         payload: dict[str, Any] = {
             "num_samples": 1,
             "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
-            "sampling_params": sp.to_tinker(),
+            "sampling_params": sp.to_mint(),
             "sampling_session_id": ssid,
             "seq_id": seq_id,
-            "prompt_logprobs": cfg.logprobs,
-            "topk_prompt_logprobs": int(cfg.topk_prompt_logprobs or 0) if cfg.logprobs else 0,
+            "prompt_logprobs": cfg.capture_logprobs,
+            "topk_prompt_logprobs": cfg.capture_prompt_topk if cfg.capture_logprobs else 0,
             "type": "sample",
         }
         async with sess.post(f"{base}/asample", json=to_wire(payload), headers=hdr) as r:
@@ -273,7 +284,7 @@ async def _tinker_retrieve_future(
     ``sample_output``); a reply without ``sequences`` means not-ready yet, so
     back off and retry until the deadline.
     """
-    poll_timeout = adapter.config.tinker.future_timeout
+    poll_timeout = adapter.config.tinker.retrieve_timeout
     delay, waited = 0.5, 0.0
     while True:
         async with sess.post(

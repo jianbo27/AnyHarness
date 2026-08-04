@@ -21,12 +21,12 @@ from anyharness.adapters import upstream as C  # noqa: E402
 from anyharness.adapters.upstream import Session  # noqa: E402
 from _fakes import FakeResp, HandlerSession  # noqa: E402
 
-ENV = ("UPSTREAM_MODE", "SLIME_SGLANG_URL", "SLIME_SESSION_ID", "MODEL_PATH", "SLIME_TOP_LOGPROBS")
+ENV = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "SLIME_SESSION_ID", "MODEL_PATH", "ANYHARNES_LOGPROBS_OUTPUT_TOPK")
 
 
 def _env(**kw):
     saved = {k: os.environ.get(k) for k in ENV}
-    os.environ.update(UPSTREAM_MODE="sglang-slash-generate", SLIME_SGLANG_URL="http://127.0.0.1:1",
+    os.environ.update(UPSTREAM_MODE="sglang-slash-generate", ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1",
                       SLIME_SESSION_ID="srv-tok", **kw)
     return saved
 

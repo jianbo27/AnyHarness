@@ -54,7 +54,7 @@ def test_main_merges_dashdash_and_env(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["anyharness", "--", "--model", "X"])
     monkeypatch.setenv("HARNESS_ARGS", "--y z")
     monkeypatch.setenv("UPSTREAM_MODE", "sglang-slash-generate")
-    monkeypatch.setenv("SLIME_SGLANG_URL", "http://x")
+    monkeypatch.setenv("ANYHARNES_UPSTREAM_URL", "http://x")
     monkeypatch.setenv("MODEL_PATH", "/m")
     monkeypatch.setenv("PROMPT", "p")
     from anyharness.cli import Config

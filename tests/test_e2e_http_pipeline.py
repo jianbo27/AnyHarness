@@ -22,7 +22,7 @@ import os
 import pytest
 
 os.environ.setdefault("UPSTREAM_MODE", "messages")
-os.environ.setdefault("SLIME_MESSAGES_UPSTREAM_URL", "http://127.0.0.1:9")
+os.environ.setdefault("ANYHARNES_UPSTREAM_URL", "http://127.0.0.1:9")
 
 from aiohttp.test_utils import TestClient, TestServer
 

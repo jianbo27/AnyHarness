@@ -21,14 +21,14 @@ from anyharness.adapters.upstream import Session  # noqa: E402
 from anyharness.adapters.types import MidStreamRequest  # noqa: E402
 from _fakes import FakeResp, HandlerSession  # noqa: E402
 
-ENV = ("UPSTREAM_MODE", "SLIME_CHAT_BASE_URL", "SLIME_CHAT_API_KEY",
-       "SLIME_CHAT_MODEL", "SLIME_CHAT_ARGS_AS_DICT", "SLIME_SESSION_ID")
+ENV = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY",
+       "ANYHARNES_UPSTREAM_MODEL", "ANYHARNES_CHAT_ARGS_AS_DICT", "SLIME_SESSION_ID")
 
 
 def _env(**kw):
     saved = {k: os.environ.get(k) for k in ENV}
-    os.environ.update(UPSTREAM_MODE="chat", SLIME_CHAT_BASE_URL="http://127.0.0.1:1/v1",
-                      SLIME_CHAT_API_KEY="t", SLIME_CHAT_MODEL="m", SLIME_SESSION_ID="b", **kw)
+    os.environ.update(UPSTREAM_MODE="chat", ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1/v1",
+                      ANYHARNES_UPSTREAM_API_KEY="t", ANYHARNES_UPSTREAM_MODEL="m", SLIME_SESSION_ID="b", **kw)
     return saved
 
 

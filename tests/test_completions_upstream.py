@@ -31,17 +31,17 @@ from anyharness.adapters.types import MidStreamRequest  # noqa: E402
 from anyharness.trajectory import MASK_LOGPROB  # noqa: E402
 from _fakes import FakeResp, HandlerSession  # noqa: E402
 
-ENV = ("UPSTREAM_MODE", "SLIME_COMPLETIONS_BASE_URL", "SLIME_COMPLETIONS_API_KEY",
-       "SLIME_COMPLETIONS_MODEL", "SLIME_COMPLETIONS_LOGPROBS",
-       "SLIME_COMPLETIONS_TOP_LOGPROBS", "SLIME_SESSION_ID")
+ENV = ("UPSTREAM_MODE", "ANYHARNES_UPSTREAM_URL", "ANYHARNES_UPSTREAM_API_KEY",
+       "ANYHARNES_UPSTREAM_MODEL", "ANYHARNES_LOGPROBS_OUTPUT_TOPK",
+       "SLIME_SESSION_ID")
 
 
 def _env(**kw) -> dict:
     saved = {k: os.environ.get(k) for k in ENV}
     os.environ.update(
         UPSTREAM_MODE="vllm-slash-completions",
-        SLIME_COMPLETIONS_BASE_URL="http://127.0.0.1:1/v1",
-        SLIME_COMPLETIONS_MODEL="qwen3-9b",
+        ANYHARNES_UPSTREAM_URL="http://127.0.0.1:1/v1",
+        ANYHARNES_UPSTREAM_MODEL="qwen3-9b",
         SLIME_SESSION_ID="c-sid",
         **kw,
     )
@@ -105,7 +105,7 @@ def test_paired_ids_and_logprobs_from_one_response(monkeypatch):
     """Output-side TITO: ids + logprobs from the same response, aligned."""
     turn, _, _ = _run(monkeypatch, lambda url, kw: FakeResp(
         200, _vllm_completion([10, 11, 12], logprobs=[-0.1, -0.2, -0.3])),
-        env={"SLIME_COMPLETIONS_LOGPROBS": "1"})
+        env={"ANYHARNES_LOGPROBS_OUTPUT_TOPK": "1"})
     assert turn.output_ids == [10, 11, 12]
     assert turn.output_log_probs == pytest.approx([-0.1, -0.2, -0.3])
     assert len(turn.output_ids) == len(turn.output_log_probs)
@@ -113,9 +113,9 @@ def test_paired_ids_and_logprobs_from_one_response(monkeypatch):
 
 
 def test_no_logprobs_requested_leaves_ids_only(monkeypatch):
-    """Without SLIME_COMPLETIONS_LOGPROBS, ids still arrive; logprobs empty (vacuous)."""
+    """Without ANYHARNES_LOGPROBS_OUTPUT_TOPK, ids still arrive; logprobs empty (vacuous)."""
     saved = _env()
-    os.environ.pop("SLIME_COMPLETIONS_LOGPROBS", None)
+    os.environ.pop("ANYHARNES_LOGPROBS_OUTPUT_TOPK", None)
     try:
         session = HandlerSession(lambda url, kw: FakeResp(200, _vllm_completion([5, 6])))
         monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
@@ -150,7 +150,7 @@ def test_stop_reason_mapping(monkeypatch):
 
 def test_logprobs_without_token_ids_dropped(monkeypatch):
     """Server gave logprobs but no ids -> drop logprobs (TITO: no safe id source)."""
-    saved = _env(SLIME_COMPLETIONS_LOGPROBS="1")
+    saved = _env(ANYHARNES_LOGPROBS_OUTPUT_TOPK="1")
     try:
         # response has token_logprobs but no token_ids field
         session = HandlerSession(lambda url, kw: FakeResp(200, {
@@ -170,7 +170,7 @@ def test_logprobs_without_token_ids_dropped(monkeypatch):
 
 def test_mismatched_lengths_raise_at_construction(monkeypatch):
     """Server returns unequal id/logprob counts -> fail at the boundary, not later."""
-    saved = _env(SLIME_COMPLETIONS_LOGPROBS="1")
+    saved = _env(ANYHARNES_LOGPROBS_OUTPUT_TOPK="1")
     try:
         session = HandlerSession(lambda url, kw: FakeResp(200, _vllm_completion(
             [1, 2, 3], logprobs=[-0.1, -0.2])))  # 3 ids, 2 logprobs
@@ -244,8 +244,7 @@ def test_sample_topk_logprobs_wired_end_to_end(monkeypatch):
               {"qux": -0.60, "quux": -0.70, "corge": -0.80}])
     session = HandlerSession(lambda url, kw: FakeResp(200, payload))
     monkeypatch.setattr(C.aiohttp, "ClientSession", lambda *a, **k: session)
-    saved = _env(SLIME_COMPLETIONS_LOGPROBS="1",
-                 SLIME_COMPLETIONS_TOP_LOGPROBS=str(k))
+    saved = _env(ANYHARNES_LOGPROBS_OUTPUT_TOPK=str(k))
     try:
         adapter = MetaAdapter(tokenizer=_FakeTok(), sglang_url=None)
         adapter._inbound_auth = {}
@@ -340,11 +339,11 @@ def test_cli_completions_mode_requires_base_url():
 
     saved = {k: os.environ.get(k) for k in ENV}
     os.environ.update(UPSTREAM_MODE="vllm-slash-completions", PROMPT="do a thing")
-    os.environ.pop("SLIME_COMPLETIONS_BASE_URL", None)
+    os.environ.pop("ANYHARNES_UPSTREAM_URL", None)
     try:
-        with pytest.raises(ValueError, match="SLIME_COMPLETIONS_BASE_URL"):
+        with pytest.raises(ValueError, match="ANYHARNES_UPSTREAM_URL"):
             Config().validate()
-        os.environ["SLIME_COMPLETIONS_BASE_URL"] = "http://localhost:30001/v1"
+        os.environ["ANYHARNES_UPSTREAM_URL"] = "http://localhost:30001/v1"
         Config().validate()  # now OK
     finally:
         _restore(saved)
@@ -356,7 +355,7 @@ def test_cli_completions_accepts_no_model_path():
 
     saved = {k: os.environ.get(k) for k in (*ENV, "MODEL_PATH")}
     os.environ.update(UPSTREAM_MODE="vllm-slash-completions", PROMPT="do a thing",
-                      SLIME_COMPLETIONS_BASE_URL="http://localhost:30001/v1")
+                      ANYHARNES_UPSTREAM_URL="http://localhost:30001/v1")
     os.environ.pop("MODEL_PATH", None)
     try:
         Config().validate()  # no MODEL_PATH, no error

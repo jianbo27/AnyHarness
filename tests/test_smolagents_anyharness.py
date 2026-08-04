@@ -17,9 +17,9 @@ sys.path.insert(0, PROJ + "/src")
 # manual live-network check (run with `python tests/test_smolagents_anyharness.py`),
 # not collected by pytest. A missing key makes it refuse to run at __main__ rather
 # than leak a secret into the repo.
-MINTCN_KEY = os.environ.get("SLIME_CHAT_API_KEY", "")
-MINTCN_URL = os.environ.get("SLIME_CHAT_BASE_URL", "https://mintcn.macaron.xin")
-MODEL = os.environ.get("SLIME_CHAT_MODEL", "macaron-v1-coding-venti")
+MINTCN_KEY = os.environ.get("ANYHARNES_UPSTREAM_API_KEY", "")
+MINTCN_URL = os.environ.get("ANYHARNES_UPSTREAM_URL", "https://mintcn.macaron.xin")
+MODEL = os.environ.get("ANYHARNES_UPSTREAM_MODEL", "macaron-v1-coding-venti")
 
 
 def free_port():
@@ -33,9 +33,9 @@ def start_adapter_in_thread(port, sid):
 
     os.environ.update(
         UPSTREAM_MODE="chat",
-        SLIME_CHAT_BASE_URL=MINTCN_URL,
-        SLIME_CHAT_API_KEY=MINTCN_KEY,
-        SLIME_CHAT_MODEL=MODEL,
+        ANYHARNES_UPSTREAM_URL=MINTCN_URL,
+        ANYHARNES_UPSTREAM_API_KEY=MINTCN_KEY,
+        ANYHARNES_UPSTREAM_MODEL=MODEL,
         SLIME_SESSION_ID=sid,
     )
     adapter = MetaAdapter(tokenizer=None, sglang_url=None)
@@ -76,7 +76,7 @@ def start_adapter_in_thread(port, sid):
 if __name__ == "__main__":
     if not MINTCN_KEY:
         raise SystemExit(
-            "set SLIME_CHAT_API_KEY (and optionally SLIME_CHAT_BASE_URL/SLIME_CHAT_MODEL) "
+            "set ANYHARNES_UPSTREAM_API_KEY (and optionally ANYHARNES_UPSTREAM_URL/ANYHARNES_UPSTREAM_MODEL) "
             "to run this live smolagents integration check"
         )
     port = free_port()

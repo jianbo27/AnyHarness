@@ -58,7 +58,7 @@ class CompletionsUpstream(_DelegatingSamplingUpstream):
             prompt_ids, session, body, adapter=self._a, session_id=session_id,
             inbound_auth=inbound_auth or {}, image_data=image_data,
         )
-        k = self._a.config.completions.top_logprobs or None
+        k = self._a.config.completions.capture_output_topk or None
         from anyharness.adapters.types import CompletionsUpStreamResponse
         return CompletionsUpStreamResponse(
             turn=turn,
@@ -161,7 +161,7 @@ async def call_completions(
     cfg = adapter.config.completions
     base_url = (cfg.base_url or "").rstrip("/")
     if not base_url:
-        raise RuntimeError("UPSTREAM_MODE=completions requires SLIME_COMPLETIONS_BASE_URL")
+        raise RuntimeError("UPSTREAM_MODE=vllm-slash-completions requires ANYHARNES_UPSTREAM_URL")
     if not base_url.endswith("/v1"):
         base_url = base_url + "/v1"
     _auth = inbound_auth if inbound_auth is not None else adapter._inbound_auth
@@ -179,8 +179,10 @@ async def call_completions(
         return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
     completions_sp = sp.to_completions()
 
-    want_logprobs = cfg.logprobs
-    top_k = cfg.top_logprobs
+    # Output top-k logprobs (unified cfg): capture_output_topk=0 means off; N
+    # means top-N per position (vLLM's `logprobs` field IS the top-k count, so the
+    # old bool+int pair collapses to one int). Was SLIME_COMPLETIONS_LOGPROBS + TOP.
+    top_k = cfg.capture_output_topk
 
     # Input-side TITO: prompt is a raw token-id array; vLLM uses these ids
     # verbatim (verified: prompt_token_ids echoes the input). The server never
@@ -194,15 +196,15 @@ async def call_completions(
     }
     if image_data:
         payload["multi_modal_data"] = {"image": image_data}
-    if want_logprobs:
-        payload["logprobs"] = max(1, top_k) if top_k > 0 else 1
+    if top_k > 0:
+        payload["logprobs"] = max(1, top_k)
 
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
     headers.update(extra)
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
 
     async with aiohttp.ClientSession(timeout=timeout) as sess:
         async with sess.post(f"{base_url}/completions", json=payload, headers=headers) as r:
@@ -225,7 +227,7 @@ async def call_completions(
     if isinstance(ids, list) and ids and all(isinstance(i, int) for i in ids):
         output_ids = list(ids)
     output_log_probs: list[float] = []
-    if want_logprobs:
+    if top_k > 0:
         lp_entries = (choice.get("logprobs") or {}).get("token_logprobs") or []
         output_log_probs = [float(x) for x in lp_entries
                              if isinstance(x, (int, float))]
@@ -241,7 +243,7 @@ async def call_completions(
             output_log_probs = []
     # TurnRecord.__post_init__ -> SampledSequence asserts len(ids)==len(logprobs)
     # when logprobs is non-empty; a mismatch raises here at the upstream boundary.
-    top_raw = (choice.get("logprobs") or {}).get("top_logprobs") if want_logprobs and top_k > 0 else None
+    top_raw = (choice.get("logprobs") or {}).get("top_logprobs") if top_k > 0 else None
     finish = choice.get("finish_reason") or "stop"
     return TurnRecord(
         prompt_ids=list(prompt_ids),

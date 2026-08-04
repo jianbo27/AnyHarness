@@ -14,10 +14,11 @@ keep the runtime edge midstream -> samplingupstream (not the reverse).
 
 from __future__ import annotations
 
-import dataclasses
 import itertools
 import logging
 from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel, ConfigDict
 
 from anyharness.trajectory import TopkLogprobs, TurnRecord
 
@@ -28,20 +29,20 @@ if TYPE_CHECKING:  # erase the samplingupstream -> midstream runtime edge
 logger = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass
-class Session:
+class Session(BaseModel):
     """Per-sid adapter state: sampling defaults and context budget.
 
     Trajectory state lives in the shared TrajectoryManager (BaseAdapter.manager),
     not here.
     """
 
-    sampling_defaults: dict = dataclasses.field(default_factory=dict)
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
+
+    sampling_defaults: dict = {}
     max_context_tokens: int = 0
 
 
-@dataclasses.dataclass
-class SamplingParams:
+class SamplingParams(BaseModel):
     """Sampling parameters parsed once from the request body + session defaults.
 
     A neutral representation each upstream reads to build its wire-specific
@@ -49,6 +50,8 @@ class SamplingParams:
     them; chat/responses forward temperature/top_p/stop — a fix, previously
     dropped). Replaces the sglang-shaped ``_sampling_params`` dict.
     """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
 
     temperature: float | None = None
     max_tokens: int = 4096
@@ -171,8 +174,7 @@ class SamplingParams:
         return sp, over_budget
 
 
-@dataclasses.dataclass(frozen=True)
-class SamplingResult:
+class SamplingResult(BaseModel):
     """One upstream turn. Exactly one of (content_blocks | token-level ids) is
     meaningful; the consumer branches on ``content_blocks``, not on a mode string.
 
@@ -181,15 +183,33 @@ class SamplingResult:
     ``content_blocks`` None and populate ``turn.output_ids``/``output_log_probs``.
     ``top_logprobs`` carries the per-turn top-k (sglang only), carried by value
     on the response (no side-channel).
+
+    The list/dict-typed fields are typed ``Any`` deliberately: pydantic v2
+    deep-copies ``list``/``dict`` fields during validation, which would break
+    the reference-passthrough contract
+    (``mid.content_blocks is result.content_blocks``) — ``Any`` keeps the exact
+    object the caller handed in. ``__setattr__`` is overridden to raise
+    ``AttributeError`` (not pydantic's ``ValidationError``) so the frozen-
+    assignment tests on the ``_BaseUpStreamResponse`` subclasses keep matching.
     """
 
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, extra="forbid")
+
     turn: TurnRecord
-    content_blocks: list[dict] | None = None
-    top_logprobs: list | None = None
+    content_blocks: Any = None
+    top_logprobs: Any = None
     # Upstream-reported token counts (None = token-level backend, or upstream
     # omitted usage; caller falls back to len(prompt_ids)/len(turn.output_ids)).
     # Keys: input_tokens, output_tokens.
-    usage: dict | None = None
+    usage: Any = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Frozen: surface the same AttributeError the dataclass raised (not
+        # pydantic's ValidationError) so the read-only-view assignment tests
+        # on _BaseUpStreamResponse (output_ids = ...) keep passing.
+        raise AttributeError(
+            f"{type(self).__name__} is frozen; cannot assign field {name!r}"
+        )
 
 
 class SamplingUpstream:

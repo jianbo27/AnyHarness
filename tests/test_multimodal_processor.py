@@ -102,6 +102,10 @@ def test_image_items_url_passthrough_and_none(mm):
 
 
 def test_to_jpeg_flattens_rgba_and_returns_none_on_garbage():
+    # PIL (pillow) is an optional extra — midstream/multimodal._to_jpeg imports
+    # it at runtime for the VL image re-encode. Skip cleanly when the extra
+    # isn't installed rather than erroring, matching the transformers guards.
+    pytest.importorskip("PIL")
     from anyharness.adapters.midstream.multimodal import _to_jpeg
     assert _to_jpeg(b"not an image") is None
     png = base64.b64decode(_png_b64())

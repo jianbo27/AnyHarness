@@ -65,6 +65,31 @@ def test_hub_to_anthropic_tool_result_paired_with_call_id():
     assert tr_block["tool_use_id"] == tu["id"]
 
 
+def test_hub_to_anthropic_wiremodel_messages_not_dropped():
+    """Regression: when the translated messages are WireModel wire types (a
+    ToolMessage tool-role message + a ToolCall inside assistant tool_calls —
+    the shapes _translate_chat/_translate_messages produce), hub_to_anthropic
+    must NOT silently drop them. isinstance(m, dict) is False for a WireModel,
+    so the pre-fix guard skipped every WireModel message/tool_call."""
+    from anyharness.adapters.downstream.common import ToolMessage
+    from anyharness.adapters.downstream import tool_call_dict
+    msgs, _ = hub_to_anthropic_messages([
+        {"role": "user", "content": "do it"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            tool_call_dict("read", {"path": "x"})],  # a ToolCall WireModel
+        "thinking_signature": "S"},
+        ToolMessage(role="tool", tool_call_id="c0", content="result"),  # WireModel
+    ])
+    # the tool-role ToolMessage survives -> a user tool_result block exists
+    tr = [b for m in msgs if m["role"] == "user"
+          for b in m["content"] if b.get("type") == "tool_result"]
+    assert tr, "ToolMessage WireModel was dropped from the Anthropic body"
+    # the assistant ToolCall WireModel survives -> a tool_use block exists
+    asst = [m for m in msgs if m["role"] == "assistant"][0]
+    tu = [b for b in asst["content"] if b.get("type") == "tool_use"]
+    assert tu, "ToolCall WireModel was dropped from the assistant tool_use"
+
+
 def test_hub_to_anthropic_first_msg_must_be_user():
     """If the first message is assistant, a blank user message is prepended."""
     msgs, _ = hub_to_anthropic_messages([

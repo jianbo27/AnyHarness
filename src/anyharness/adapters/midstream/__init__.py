@@ -13,7 +13,6 @@ classes); upstream references us only under TYPE_CHECKING.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import logging
 import os
@@ -22,7 +21,10 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from pydantic import BaseModel, ConfigDict
+
 import aiohttp
+from anyharness.adapters.wire_model import WireModel, to_wire, wire_dumps
 from aiohttp import web
 
 from anyharness.parsing import parse_model_output
@@ -77,13 +79,14 @@ _BETA_DENYLIST: set[str] = {
     "prompt-caching-scope-2026-01-05",
     "advanced-tool-use-2025-11-20",
 }
-@dataclasses.dataclass
-class Reply:
+class Reply(BaseModel):
     """Output of an adapter's _build_reply, consumed by _run_turn.
 
     manager_message and finish_reason feed record_turn and the debug callback;
     wire is opaque to the pipeline and only the adapter's own _respond reads it.
     """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     manager_message: dict
     finish_reason: str
@@ -140,18 +143,21 @@ def _stringify_tool_call_args(messages: list[dict]) -> list[dict]:
 
     The tree stores arguments as a dict (HF shape), but some OpenAI-compatible
     upstreams reject dict arguments in a replayed assistant message. This is a
-    wire-only transform for the chat upstream; the tree is untouched (dict).
+    wire-only transform for the chat upstream; the tree is untouched. The
+    messages/tool_calls may be plain dicts OR :class:`WireModel` wire types
+    (``ToolCall`` from :func:`tool_call_dict`); both are read via ``.get`` and
+    copied through :func:`to_wire`.
     """
     out: list[dict] = []
     for m in messages:
-        if not isinstance(m, dict) or m.get("role") != "assistant" or not isinstance(m.get("tool_calls"), list):
+        if not isinstance(m, (dict, WireModel)) or m.get("role") != "assistant" or not isinstance(m.get("tool_calls"), list):
             out.append(m)
             continue
-        m2 = dict(m)
+        m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
         tcs = []
         for tc in m["tool_calls"]:
-            if isinstance(tc, dict):
-                tc2 = dict(tc)
+            if isinstance(tc, (dict, WireModel)):
+                tc2 = to_wire(tc) if isinstance(tc, WireModel) else dict(tc)
                 fn = tc2.get("function")
                 if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
                     fn = dict(fn)
@@ -178,19 +184,19 @@ def _ensure_tool_call_ids(messages: list[dict]) -> list[dict]:
     counter = 0
     pending: list[str] = []  # ids emitted by the last assistant turn, awaiting tool msgs
     for m in messages:
-        if not isinstance(m, dict):
+        if not isinstance(m, (dict, WireModel)):
             out.append(m)
             continue
         role = m.get("role")
         if role == "assistant" and isinstance(m.get("tool_calls"), list):
-            m2 = dict(m)
+            m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
             tcs = []
             pending = []
             for tc in m["tool_calls"]:
-                if not isinstance(tc, dict):
+                if not isinstance(tc, (dict, WireModel)):
                     tcs.append(tc)
                     continue
-                tc2 = dict(tc)
+                tc2 = to_wire(tc) if isinstance(tc, WireModel) else dict(tc)
                 tid = tc2.get("id") or f"call_{counter}"
                 if not tc2.get("id"):
                     counter += 1
@@ -201,7 +207,7 @@ def _ensure_tool_call_ids(messages: list[dict]) -> list[dict]:
             m2["tool_calls"] = tcs
             out.append(m2)
         elif role == "tool":
-            m2 = dict(m)
+            m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
             if not m2.get("tool_call_id") and pending:
                 m2["tool_call_id"] = pending.pop(0)
             out.append(m2)
@@ -403,7 +409,7 @@ class BaseAdapter:
             try:
                 async with aiohttp.ClientSession() as sess:
                     async with sess.post(
-                        f"{url}{path}", json=payload,
+                        f"{url}{path}", json=to_wire(payload),
                         headers={"Content-Type": "application/json", **self._inbound_auth},
                     ) as r:
                         if r.status >= 400:
@@ -563,12 +569,19 @@ class BaseAdapter:
         text = ""
         usage_out = 0
         content_blocks: list[dict] = []
+        # Forward the client's own credentials (Authorization / x-api-key /
+        # x-goog-api-key / anthropic-version / anthropic-beta) upstream so the
+        # messages endpoint can authenticate. inbound_auth is captured per-turn
+        # in _run_turn (NOT stashed on self._inbound_auth, which stays {} for
+        # concurrency safety); fall back to the instance attr only when the
+        # caller didn't pass one (mirrors the chat/responses paths at 670/772).
+        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
                 async with sess.post(
                     f"{upstream}/v1/messages",
-                    json=fwd_body,
-                    headers={"Content-Type": "application/json", **self._inbound_auth},
+                    json=to_wire(fwd_body),
+                    headers={"Content-Type": "application/json", **_auth},
                 ) as r:
                     if r.status >= 400:
                         detail = await r.text()
@@ -699,7 +712,7 @@ class BaseAdapter:
         timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
-                async with sess.post(f"{base_url}/chat/completions", json=payload, headers=headers) as resp:
+                async with sess.post(f"{base_url}/chat/completions", json=to_wire(payload), headers=headers) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
                         raise RuntimeError(f"chat upstream {resp.status}: {text[:400]}")
@@ -797,7 +810,7 @@ class BaseAdapter:
                     "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}},
                 }
                 for t in tools_schema
-                if isinstance(t, dict) and t.get("function")
+                if isinstance(t, (dict, WireModel)) and t.get("function")
             ]
         sp = SamplingParams.from_body(body, session, max_token_keys=self.max_token_keys, stop_keys=self.stop_keys)
         payload["max_output_tokens"] = int(sp.max_tokens)
@@ -822,7 +835,7 @@ class BaseAdapter:
 
         timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
         async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.post(f"{base_url}/responses", json=payload, headers=headers) as resp:
+            async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
                     raise RuntimeError(f"responses upstream {resp.status}: {text[:400]}")
@@ -887,10 +900,10 @@ class BaseAdapter:
         """
         if not tools_schema or not blocks:
             return blocks
-        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+        if any(isinstance(b, (dict, WireModel)) and b.get("type") == "tool_use" for b in blocks):
             return blocks
         if not any(
-            isinstance(b, dict) and b.get("type") == "text" and "<tool_call>" in (b.get("text") or "")
+            isinstance(b, (dict, WireModel)) and b.get("type") == "text" and "<tool_call>" in (b.get("text") or "")
             for b in blocks
         ):
             return blocks
@@ -900,7 +913,7 @@ class BaseAdapter:
         out: list[dict] = []
         recovered = 0
         for b in blocks:
-            if not (isinstance(b, dict) and b.get("type") == "text"):
+            if not (isinstance(b, (dict, WireModel)) and b.get("type") == "text"):
                 out.append(b)
                 continue
             cleaned, tool_uses = parse_xml_tool_uses(b.get("text") or "", tools_schema)
@@ -944,7 +957,7 @@ class BaseAdapter:
         blocks = self._recover_text_tool_calls(blocks, tools_schema)
         manager_message, stop_reason = _build_reply_parts_from_blocks(blocks, finish)
         # manager_finish_reason: tool_calls if any tool_use present, else the raw finish
-        has_tool_use = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks)
+        has_tool_use = any(isinstance(b, (dict, WireModel)) and b.get("type") == "tool_use" for b in blocks)
         fr = "tool_calls" if has_tool_use else (finish or "stop")
         return Reply(manager_message=manager_message, finish_reason=fr, wire=(blocks, stop_reason))
 
@@ -1243,7 +1256,7 @@ class BaseAdapter:
                 reply = self._reply_from_content_blocks(mid_resp.content_blocks, turn.finish_reason, tools_schema)
             else:
                 reply = self._build_reply(parsed, turn.finish_reason, translated, tools_schema)
-            turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
+            turn = turn.model_copy(update={"ill_formed": parsed.ill_formed})
 
             # Truthful usage: message-level backends report the upstream's own token counts
             # (server-rendered). Token-level backends (sglang/mint) leave usage None

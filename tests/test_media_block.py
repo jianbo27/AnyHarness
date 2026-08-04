@@ -24,6 +24,7 @@ from anyharness.adapters.downstream.common import (  # noqa: E402
     VideoBlock,
     block_from_dict,
 )
+from anyharness.adapters.wire_model import WireModel, wire_dumps  # noqa: E402
 
 ANTHROPIC_B64 = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
 ANTHROPIC_URL = {"type": "image", "source": {"type": "url", "url": "https://x/a.jpg"}}
@@ -37,12 +38,14 @@ ANTHROPIC_DOC = {"type": "document", "source": {"type": "base64", "media_type": 
 
 
 def test_subclass_hierarchy():
-    """Every media block is a MediaBlock, which is a ContentBlock, which is a dict."""
+    """Every media block is a MediaBlock, which is a ContentBlock, which is a
+    WireModel (the dict-subclass hierarchy became a WireModel hierarchy when the
+    wire types moved to pydantic v2)."""
     for raw in (ANTHROPIC_B64, OPENAI_DATA_URI, SGLANG_VIDEO, RESPONSES_AUDIO, ANTHROPIC_DOC):
         b = block_from_dict(raw)
         assert isinstance(b, MediaBlock)
         assert isinstance(b, ContentBlock)
-        assert isinstance(b, dict)
+        assert isinstance(b, WireModel)
 
 
 def test_wire_type_maps_to_right_subclass():
@@ -144,11 +147,13 @@ def test_document_converters():
 
 def test_media_blocks_round_trip_through_json_unchanged():
     """The wire boundary is JSON: a parsed block serializes back byte-identically
-    (the subclass is a dict, no fields added or dropped)."""
+    (the WireModel carries exactly the wire dict's keys, no fields added or
+    dropped). wire_dumps is the serialization path — a BaseModel is not a dict,
+    so bare json.dumps(block) raises."""
     for raw in (ANTHROPIC_B64, ANTHROPIC_URL, OPENAI_DATA_URI, RESPONSES_IMG,
                 SGLANG_VIDEO, RESPONSES_AUDIO, ANTHROPIC_DOC):
         b = block_from_dict(raw)
-        assert json.loads(json.dumps(b)) == raw
+        assert json.loads(wire_dumps(b)) == raw
         assert b == raw  # dict equality preserved (tree history-matching contract)
 
 

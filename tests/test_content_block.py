@@ -39,6 +39,7 @@ from anyharness.adapters.downstream.common import (  # noqa: E402
     AudioBlock,
     block_from_dict,
 )
+from anyharness.adapters.wire_model import WireModel, to_wire, wire_dumps  # noqa: E402
 
 
 def test_factory_upgrades_each_known_type():
@@ -74,11 +75,13 @@ def test_factory_is_idempotent():
 
 
 def test_json_round_trip_unchanged():
-    """Blocks cross a JSON wire: json.dumps(block) == json.dumps(equivalent dict),
-    and json.loads then block_from_dict restores the typed subclass."""
+    """Blocks cross a JSON wire: wire_dumps(block) == json.dumps(equivalent dict),
+    and json.loads then block_from_dict restores the typed subclass. The carriers
+    are pydantic WireModels now, so bare json.dumps(block) raises — wire_dumps is
+    the wire-serialization path (a BaseModel is not a dict)."""
     orig = TextBlock({"type": "text", "text": "hi"})
-    assert json.dumps(orig) == json.dumps({"type": "text", "text": "hi"})
-    restored = block_from_dict(json.loads(json.dumps(orig)))
+    assert wire_dumps(orig) == json.dumps({"type": "text", "text": "hi"})
+    restored = block_from_dict(json.loads(wire_dumps(orig)))
     assert isinstance(restored, TextBlock)
     assert restored == orig
 
@@ -128,9 +131,10 @@ def test_blocks_list_upgraded_at_producer_boundary():
     assert isinstance(upgraded[1], TextBlock)
     assert isinstance(upgraded[2], ToolUseBlock)
     assert isinstance(upgraded[3], ImageBlock)
-    # the list still serializes to the same JSON as the raw list
-    assert json.dumps(upgraded, default=list) is not None
-    assert [dict(b) for b in upgraded] == raw  # structural equality preserved
+    # the list still serializes to the same JSON as the raw list (wire_dumps
+    # unwraps WireModel blocks to their wire dicts)
+    assert wire_dumps(upgraded) is not None
+    assert [to_wire(b) for b in upgraded] == raw  # structural equality preserved
 
 
 # =========================================================================== #
@@ -225,15 +229,19 @@ def test_L3_upgrade_type_is_stable(cid, block, expected):
 @pytest.mark.parametrize("cid,block,expected", list(_BLOCK_SAMPLES),
                          ids=[s[0] for s in _BLOCK_SAMPLES])
 def test_L4_json_round_trip_lossless(cid, block, expected):
-    """L4 — JSON lossless: the wire boundary is JSON. ``json.dumps`` of the
+    """L4 — JSON lossless: the wire boundary is JSON. Serialization of the
     upgraded block must equal ``json.dumps`` of the input (no extra/missing
-    keys), and re-parsing + re-upgrading recovers a value-equal typed block."""
+    keys), and re-parsing + re-upgrading recovers a value-equal typed block.
+    Known types are WireModels (serialized via wire_dumps — a BaseModel is not a
+    dict, so bare json.dumps raises); unknown types stay plain dicts (json.dumps
+    unchanged)."""
     upgraded = block_from_dict(block)
-    assert json.dumps(upgraded, sort_keys=True) == json.dumps(block, sort_keys=True), (
+    dump = wire_dumps if isinstance(upgraded, WireModel) else json.dumps
+    assert dump(upgraded, sort_keys=True) == json.dumps(block, sort_keys=True), (
         f"{cid}: wire serialization diverged after upgrade")
     if expected is dict:
         return  # unknown types have no subclass to recover
-    reparsed = block_from_dict(json.loads(json.dumps(upgraded)))
+    reparsed = block_from_dict(json.loads(dump(upgraded)))
     assert reparsed == upgraded, f"{cid}: value changed across json round-trip"
     assert isinstance(reparsed, expected), (
         f"{cid}: type lost across json round-trip ({type(reparsed).__name__})")

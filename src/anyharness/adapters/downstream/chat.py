@@ -16,6 +16,7 @@ from typing import Any
 from aiohttp import web
 
 from anyharness.adapters.downstream.common import ToolMessage, _sse_stream, block_from_dict
+from anyharness.adapters.wire_model import WireModel, to_wire
 
 
 # ChatDownstream has moved to anyharness.adapters.downstream.impls
@@ -123,9 +124,9 @@ async def _respond_chat(request, body, reply, in_tok, out_tok, stream) -> web.St
         # pair the following tool result. Matches what _respond_responses does.
         wire_tcs: list[dict] = []
         for i, tc in enumerate(mm["tool_calls"]):
-            if not isinstance(tc, dict):
+            if not isinstance(tc, (dict, WireModel)):
                 continue
-            tc2 = dict(tc)
+            tc2 = to_wire(tc) if isinstance(tc, WireModel) else dict(tc)
             fn = tc2.get("function")
             if isinstance(fn, dict):
                 fn = dict(fn)

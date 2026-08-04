@@ -21,6 +21,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from anyharness.adapters.wire_model import wire_dumps
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,7 +52,7 @@ def dump_samples(samples: list[Any], out_dir: str | Path) -> Path:
     jsonl_path = out / "trajectories.jsonl"
     with jsonl_path.open("w", encoding="utf-8") as f:
         for s in samples:
-            f.write(json.dumps(_sample_to_record(s), ensure_ascii=False) + "\n")
+            f.write(wire_dumps(_sample_to_record(s), ensure_ascii=False) + "\n")
 
     # --- trajectories.md (human-readable) ---
     md_path = out / "trajectories.md"
@@ -58,7 +60,7 @@ def dump_samples(samples: list[Any], out_dir: str | Path) -> Path:
     for i, s in enumerate(samples):
         prompt = s.prompt
         if isinstance(prompt, list):
-            prompt = json.dumps(prompt, ensure_ascii=False, indent=2)
+            prompt = wire_dumps(prompt, ensure_ascii=False, indent=2)
         response = s.response or ""
         n_tok = len(s.tokens) if s.tokens else 0
         n_resp = sum(s.loss_mask) if s.loss_mask else 0
@@ -207,7 +209,7 @@ def dump_samples_sft(
             record["meta"]["format"] = _SFT_FORMATS[flavor]
             if flavor == "openai_wire":
                 record = _stringify_tool_arguments(record)
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(wire_dumps(record, ensure_ascii=False) + "\n")
 
     logger.info(
         "dumped %d message-level sample(s) (flavor=%s) to %s",

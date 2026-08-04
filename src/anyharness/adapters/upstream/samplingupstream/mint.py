@@ -23,6 +23,7 @@ import aiohttp
 
 from anyharness.trajectory import TurnRecord
 from anyharness.adapters.upstream.chunks import EncodedTextChunk
+from anyharness.adapters.wire_model import to_wire
 from anyharness.adapters.upstream.samplingupstream.core import (
     SamplingParams,
     SamplingResult,
@@ -171,7 +172,7 @@ async def call_mint_sample(
             "topk_prompt_logprobs": int(cfg.topk_prompt_logprobs or 0) if cfg.logprobs else 0,
             "type": "sample",
         }
-        async with sess.post(f"{base}/api/v1/asample", json=payload, headers=asample_hdr) as r:
+        async with sess.post(f"{base}/api/v1/asample", json=to_wire(payload), headers=asample_hdr) as r:
             if r.status >= 400:
                 text = await r.text()
                 logger.warning(

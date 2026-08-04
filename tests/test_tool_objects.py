@@ -89,7 +89,8 @@ def test_toolresult_content_excluded_from_equality():
     # content is still read by subscript / json round-trips with the real value
     assert r1.get("content") == "big payload"
     import json
-    assert json.loads(json.dumps(r1))["content"] == "big payload"
+    from anyharness.adapters.wire_model import wire_dumps
+    assert json.loads(wire_dumps(r1))["content"] == "big payload"
 
 
 def test_toolresult_mismatched_id_not_equal():

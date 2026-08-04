@@ -1,8 +1,12 @@
-"""Self-checks for the PromptChunk dict-subclass hierarchy (tinker/mint chunks).
+"""Self-checks for the PromptChunk wire-type hierarchy (tinker/mint chunks).
 
 Locks the typed builders + factory + JSON/dict-equality invariants. Mirrors the
-ToolCall/ContentBlock pattern: wire boundary stays JSON dict, == stays plain
-dict equality, json.dumps unchanged.
+ToolCall/ContentBlock pattern: the wire boundary stays JSON (via wire_dumps), ==
+stays structural dict equality (via the WireModel __eq__ shim), and the factory
+stays identity-idempotent. The carriers are pydantic v2 WireModel models now
+(not dict subclasses), so the assertions check ``isinstance(c, PromptChunk)``
+and the dict-shaped contract (== / .get / wire_dumps round-trip) rather than
+``isinstance(c, dict)``.
 """
 
 from __future__ import annotations
@@ -20,15 +24,16 @@ from anyharness.adapters.upstream import (
     ImageAssetPointerChunk,
     chunk_from_dict,
 )
+from anyharness.adapters.wire_model import WireModel, wire_dumps
 
 
 def test_encoded_text_chunk_builder_and_props():
     c = EncodedTextChunk.from_tokens([1, 2, 3])
-    assert isinstance(c, EncodedTextChunk) and isinstance(c, PromptChunk) and isinstance(c, dict)
+    assert isinstance(c, EncodedTextChunk) and isinstance(c, PromptChunk) and isinstance(c, WireModel)
     assert c.kind == "encoded_text"
     assert c.tokens == [1, 2, 3]
     assert c.length == 3
-    # wire shape unchanged
+    # wire shape unchanged (structural == against the plain dict)
     assert c == {"type": "encoded_text", "tokens": [1, 2, 3]}
 
 
@@ -60,6 +65,7 @@ def test_factory_unknown_type_stays_plain_dict():
     raw = {"type": "dmel", "dmel": "base64tensor"}
     out = chunk_from_dict(raw)
     assert out is raw  # unknown -> unchanged by identity, no upgrade
+    assert type(out) is dict  # genuinely a plain dict, not a WireModel
 
 
 def test_factory_idempotent_on_typed():
@@ -68,13 +74,13 @@ def test_factory_idempotent_on_typed():
 
 
 def test_json_round_trip_and_dict_equality():
-    """Wire boundary is JSON: a typed chunk serializes byte-identically and
-    equals the plain dict (tree history-matching contract preserved)."""
+    """Wire boundary is JSON: a typed chunk serializes byte-identically (via
+    wire_dumps) and equals the plain dict (tree history-matching contract)."""
     for c in (EncodedTextChunk.from_tokens([1, 2]),
               ImageChunk.from_bytes("AAAA", expected_tokens=4),
               ImageAssetPointerChunk.from_url("https://x/a.jpg")):
-        assert json.loads(json.dumps(c)) == c
-        assert c == dict(c)
+        assert json.loads(wire_dumps(c)) == c
+        assert c == dict(c)  # dict(c) iterates keys -> {k: c[k]}; __eq__ compares
 
 
 def test_render_prompt_chunks_emits_typed_chunks():

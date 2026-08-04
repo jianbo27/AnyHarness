@@ -246,6 +246,7 @@ class BaseAdapter:
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
         stream_dir: str | None = None,
+        export_callback: Callable[[str, list], None] | None = None,
     ) -> None:
         self.tokenizer = AdapterTokenizer(tokenizer) if tokenizer is not None else tokenizer
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
@@ -320,6 +321,12 @@ class BaseAdapter:
         self.manager = TrajectoryManager(**mgr_kwargs)
 
         self.debug_callback: Callable[..., None] | None = debug_callback
+        # Optional non-destructive export hook: fired at the end of export(sid)
+        # with (sid, samples) so programmatic callers (RL loops using anyharness
+        # as a library) receive Sample batches passively instead of calling
+        # finish_session. CLI passes None (it does its own dump). Mirrors the
+        # debug_callback's try/except + logger.exception guard (see _fire_export_callback).
+        self.export_callback: Callable[[str, list], None] | None = export_callback
         # per-sid turn cap: return 429 to kill the run once exceeded
         self.max_turns_per_sid: int | None = max_turns_per_sid
         self._sid_turn_count: dict[str, int] = {}
@@ -1058,6 +1065,110 @@ class BaseAdapter:
         except Exception:
             self.logger.exception("[%s] sid=%s shutdown drain failed", self.log_prefix, sid)
 
+    def export(
+        self,
+        sid: str,
+        *,
+        base_sample,
+        reward: float = 0.0,
+        extra_metadata: dict | None = None,
+        decode_response: bool = True,
+    ) -> list:
+        """Non-destructive linearize: turn this sid's routing tree into
+        :class:`Sample` objects **without dropping the tree**.
+
+        The tree, the per-sid Session, and the ``_sid_tools`` cache all stay,
+        so ``export`` is repeatable — call it again with a different reward /
+        extra_metadata to re-linearize. Pair with :meth:`close` (stop + release)
+        for the old :meth:`finish_session` lifecycle; the CLI does
+        ``export -> dump -> close``.
+
+        ``ServerUpstream`` backends (messages/chat/responses, no tokens) take
+        the message-level path (one Sample per routing leaf); token-level
+        backends (sglang/mint/tinker/completions) take :meth:`peek_trajectory`
+        and (when ``decode_response`` and a tokenizer is set) decode the
+        trained tail into ``.response``. Fires :attr:`export_callback` (if set)
+        with ``(sid, samples)`` at the end.
+        """
+        # messages mode carries no tokens (output_ids == []): the token-level
+        # peek_trajectory would return [] -- use the message-level linearizer
+        # instead (one Sample per routing leaf, tools surfaced from _sid_tools).
+        if isinstance(self.upstream, ServerUpstream):
+            samples = self._export_messages(sid, base_sample=base_sample, reward=reward,
+                                            extra_metadata=extra_metadata)
+        else:
+            session = self.store.get(sid)
+            max_sample_tokens = int(getattr(session, "max_context_tokens", 0) or 0) if session is not None else 0
+            samples = self.manager.peek_trajectory(
+                sid,
+                base_sample=base_sample,
+                reward=reward,
+                extra_metadata=extra_metadata,
+                max_sample_tokens=max_sample_tokens,
+            )
+            if decode_response:
+                for s in samples:
+                    rlen = int(s.response_length or 0)
+                    s.response = (
+                        self.tokenizer.decode(s.tokens[-rlen:], skip_special_tokens=False)
+                        if rlen and s.tokens and self.tokenizer is not None else ""
+                    )
+        self._fire_export_callback(sid, samples)
+        return samples
+
+    def _export_messages(
+        self,
+        sid: str,
+        *,
+        base_sample,
+        reward: float = 0.0,
+        extra_metadata: dict | None = None,
+    ) -> list:
+        """Message-level (non-destructive) linearize: the ServerUpstream path of
+        :meth:`export`. Peeks the tree into message-level Samples (one per
+        routing leaf) without popping it; surfaces the per-sid tools schema."""
+        from anyharness.message_dump import peek_trajectory_messages
+
+        # Surface the tools_schema the model saw this session onto the Sample.
+        # tools_schema is keyed by sid on the adapter; node.metadata carries it
+        # too (per-turn), so the linearizer can fall back to the chain.
+        tools_schema = self._sid_tools.get(sid)
+        md = dict(extra_metadata or {})
+        if tools_schema is not None and "tools" not in md:
+            md["tools"] = tools_schema
+        return peek_trajectory_messages(
+            self.manager, sid, base_sample=base_sample, reward=reward, extra_metadata=md
+        )
+
+    def _fire_export_callback(self, sid: str, samples: list) -> None:
+        """Run the optional export callback (passive Sample sink). Mirrors the
+        debug_callback's try/except + logger.exception guard."""
+        callback = self.export_callback
+        if callback is None:
+            return
+        try:
+            callback(sid, samples)
+        except Exception:
+            self.logger.exception("export_callback failed (sid=%s)", sid)
+
+    async def close(self, sid: str, *, wait_timeout: float = 5.0) -> None:
+        """Stop + release a session: wait out in-flight turns, drop the per-sid
+        Session / tools cache / in-memory tree, and flush the stream-log handle.
+
+        The in-memory tree is dropped (it was :meth:`export`-able before this);
+        the stream log (``<stream_dir>/<sid>.stream.jsonl``) persists, so the
+        tree can be :meth:`~TrajectoryManager.replay`'d and re-exported after a
+        crash/restart. Use :meth:`export` first if you want the Samples.
+        """
+        await self.shutdown_session(sid, wait_timeout=wait_timeout)
+        self.store.pop(sid, None)
+        self._sid_tools.pop(sid, None)
+        self.manager.drop_session(sid)
+        # Flush + close the stream-log handle for this sid. The file persists
+        # (it's the recovery record; trajectories.jsonl is the consumed data).
+        if self._tree_sink is not None:
+            self._tree_sink.close(sid)
+
     async def finish_session(
         self,
         sid: str,
@@ -1067,84 +1178,20 @@ class BaseAdapter:
         extra_metadata: dict | None = None,
         wait_timeout: float = 5.0,
     ) -> list:
-        """Drain a session's trajectory into fully-formed Sample objects.
-
-        Waits out in-flight requests for the sid, linearises the per-sid tree,
-        then decodes each sample's trained tail into .response (the manager is
-        tokenizer-free, so the adapter that owns the tokenizer fills this in).
-        Idempotent: a second call for an already-popped sid returns [].
+        """Deprecated: use :meth:`export` then :meth:`close`. Kept as a shim so
+        existing callers (cli, tests) keep working — ``export`` (non-destructive
+        linearize+decode) then ``close`` (stop+release). The order swap (export
+        before shutdown) is safe: export is a pure tree read with no I/O, and
+        finish_session is only called after the harness exits (no in-flight turns).
         """
-        await self.shutdown_session(sid, wait_timeout=wait_timeout)
-        session = self.store.pop(sid, None)
-        max_sample_tokens = int(getattr(session, "max_context_tokens", 0) or 0) if session is not None else 0
-
-        # messages mode carries no tokens (output_ids == []): the token-level
-        # get_trajectory would return [] -- and it pops the per-sid tree while
-        # doing so, leaving nothing for a message-level fallback to read. So in
-        # ServerUpstream backends (messages/chat/responses) carry no tokens
-        # (output_ids == []): the token-level get_trajectory would return [] and
-        # pop the per-sid tree while doing so, leaving nothing for a message-level
-        # fallback. Branch to the message-level path BEFORE touching get_trajectory.
-        if isinstance(self.upstream, ServerUpstream):
-            return self._finish_messages_session(
-                sid, base_sample=base_sample, reward=reward, extra_metadata=extra_metadata
-            )
-
-        samples = self.manager.get_trajectory(
-            sid,
-            base_sample=base_sample,
-            reward=reward,
-            extra_metadata=extra_metadata,
-            max_sample_tokens=max_sample_tokens,
-        )
-        for s in samples:
-            rlen = int(s.response_length or 0)
-            s.response = (
-                self.tokenizer.decode(s.tokens[-rlen:], skip_special_tokens=False) if rlen and s.tokens else ""
-            )
-        return samples
-
-    def _finish_messages_session(
-        self,
-        sid: str,
-        *,
-        base_sample,
-        reward: float = 0.0,
-        extra_metadata: dict | None = None,
-    ) -> list:
-        """Message-level SFT fallback: linearize the per-sid tree into message
-        ``Sample`` objects (one per routing leaf). Lazily imported to avoid a
-        circular import (``message_dump`` imports ``types`` only, but keeping
-        the import local documents the fallback boundary)."""
-        from anyharness.message_dump import get_trajectory_messages
-
-        # Surface the tools_schema the model saw this session onto the dumped
-        # Sample. tools_schema is keyed by sid on the adapter; node.metadata
-        # carries it too (per-turn), so the dump can fall back to the chain.
-        tools_schema = self._sid_tools.get(sid)
-        md = dict(extra_metadata or {})
-        if tools_schema is not None and "tools" not in md:
-            md["tools"] = tools_schema
-        samples = get_trajectory_messages(
-            self.manager,
-            sid,
-            base_sample=base_sample,
-            reward=reward,
-            extra_metadata=md,
-        )
-        # consumed: drop the sid-keyed tools cache too
-        self._sid_tools.pop(sid, None)
+        samples = self.export(sid, base_sample=base_sample, reward=reward,
+                              extra_metadata=extra_metadata)
+        await self.close(sid, wait_timeout=wait_timeout)
         return samples
 
     async def drop_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
-        await self.shutdown_session(sid, wait_timeout=wait_timeout)
-        self.store.pop(sid, None)
-        self._sid_tools.pop(sid, None)
-        self.manager.drop_session(sid)
-        # Flush + close the stream-log handle for this sid. The file persists
-        # (it's the recovery record; trajectories.jsonl is the consumed data).
-        if self._tree_sink is not None:
-            self._tree_sink.close(sid)
+        """Deprecated alias for :meth:`close`."""
+        await self.close(sid, wait_timeout=wait_timeout)
 
     # -- shared request pipeline ---------------------------------------------
 

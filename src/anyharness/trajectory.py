@@ -472,6 +472,49 @@ class TrajectoryManager:
                 metadata=metadata,
             )
 
+    def peek_trajectory(
+        self,
+        sid: str,
+        *,
+        base_sample: Sample,
+        reward: float = 0.0,
+        extra_metadata: dict[str, Any] | None = None,
+        max_sample_tokens: int = 0,
+    ) -> list[Sample]:
+        """Linearize this sid's routing tree into ``Sample`` objects **without
+        consuming it** — the tree and turn count stay in memory, so this can be
+        called repeatedly (e.g. re-export with a different reward /
+        max_sample_tokens). :meth:`get_trajectory` is the destructive alias
+        (peek + drop the sid).
+
+        Each routing leaf yields one or more Samples; ``reward`` is assigned in
+        full to every emitted Sample (not split across them), so each trained
+        turn carries the trajectory's outcome reward.
+        """
+        root = self._trees.get(sid)
+        if root is None:
+            return []
+
+        samples: list[Sample] = []
+        # Call-local seen set: the first leaf to reach a shared generated node
+        # trains it, later siblings re-emit it as loss_mask=0 context. Lives in
+        # this pass only (not on the tree), so peek is repeatable/non-destructive.
+        seen: set[int] = set()
+        for routing_leaf in root.leaves():
+            if routing_leaf.is_root:
+                continue
+            chain = routing_leaf.path_from_root()
+            samples.extend(
+                self._chain_to_samples(
+                    chain, base_sample=base_sample, extra_metadata=extra_metadata,
+                    max_sample_tokens=max_sample_tokens, seen=seen,
+                )
+            )
+
+        for s in samples:
+            s.reward = reward
+        return samples
+
     def get_trajectory(
         self,
         sid: str,
@@ -481,35 +524,27 @@ class TrajectoryManager:
         extra_metadata: dict[str, Any] | None = None,
         max_sample_tokens: int = 0,
     ) -> list[Sample]:
-        """Linearize this sid's routing tree into slime ``Sample`` objects and
-        consume the session.
+        """Linearize this sid's routing tree into ``Sample`` objects and
+        **consume** the session (the sid is dropped afterwards, so a second
+        call returns ``[]``).
 
-        Each routing leaf yields one or more Samples; ``reward`` is assigned in
-        full to every emitted Sample (not split across them), so each trained
-        turn carries the trajectory's outcome reward. The sid is dropped
-        afterwards, so a second call for the same sid returns ``[]``.
+        Deprecated for non-destructive use: prefer :meth:`peek_trajectory` (or
+        ``BaseAdapter.export``, which peeks without dropping so the tree
+        survives for re-export / streaming-store replay). This is kept as the
+        terminal-consume primitive the existing callers and tests rely on; it
+        is exactly ``peek_trajectory`` + drop the sid.
         """
-        root = self._trees.get(sid)
-        if root is None:
-            return []
-
-        samples: list[Sample] = []
-        for routing_leaf in root.leaves():
-            if routing_leaf.is_root:
-                continue
-            chain = routing_leaf.path_from_root()
-            samples.extend(
-                self._chain_to_samples(
-                    chain, base_sample=base_sample, extra_metadata=extra_metadata, max_sample_tokens=max_sample_tokens
-                )
-            )
-
-        for s in samples:
-            s.reward = reward
-
+        samples = self.peek_trajectory(
+            sid,
+            base_sample=base_sample,
+            reward=reward,
+            extra_metadata=extra_metadata,
+            max_sample_tokens=max_sample_tokens,
+        )
         self._trees.pop(sid, None)
         self._turn_count.pop(sid, None)
         return samples
+
 
     def drop_session(self, sid: str) -> None:
         self._trees.pop(sid, None)
@@ -752,7 +787,9 @@ class TrajectoryManager:
         self._turn_count[sid] = asst.turn_index
         return asst
 
-    def _split_chain_into_builders(self, chain: list[MessageNode]) -> list[_SampleBuilder]:
+    def _split_chain_into_builders(
+        self, chain: list[MessageNode], seen: set[int]
+    ) -> list[_SampleBuilder]:
         """Pack the chain's generated turns into per-Sample token builders.
 
         Turns flow into the current builder until one can't extend it as an
@@ -760,13 +797,23 @@ class TrajectoryManager:
         opens a new builder -- a fork. A generated turn shared by sibling leaves
         is trained only on the first leaf to claim it; later leaves re-emit it
         as loss_mask=0 context so the shared prefix isn't double-counted.
+
+        ``seen`` is a per-linearize-pass set of node ids (``id(node)``) tracking
+        which generated assistant nodes have already been trained this pass —
+        the first leaf to reach a shared node trains it, later siblings re-emit
+        it as context. This is a *call-local* set (passed in by peek/get_trajectory),
+        so linearization is **non-destructive**: the tree's nodes are not mutated,
+        and a second peek produces identical Samples. (The previous design
+        mutated ``node.response_trained`` on the tree itself, which broke
+        repeatable peek — a second pass saw every node as already-trained and
+        emitted nothing.)
         """
         asst_nodes = [n for n in chain if n.role == "assistant" and n.turn is not None]
 
         builders: list[_SampleBuilder] = []
         for asst_node in asst_nodes:
-            trained = not asst_node.response_trained
-            asst_node.response_trained = True
+            trained = id(asst_node) not in seen
+            seen.add(id(asst_node))
 
             if not builders or (kind := builders[-1].classify_token_drift(asst_node.turn)) is DriftKind.FORK:
                 builders.append(_SampleBuilder(self._fork_threshold))
@@ -782,6 +829,7 @@ class TrajectoryManager:
         base_sample: Sample,
         extra_metadata: dict[str, Any] | None,
         max_sample_tokens: int = 0,
+        seen: set[int] | None = None,
     ) -> list[Sample]:
 
         asst_nodes = [n for n in chain if n.role == "assistant" and n.turn is not None]
@@ -796,7 +844,7 @@ class TrajectoryManager:
         }
         return [
             builder.to_sample(base_sample, md, max_sample_tokens)
-            for builder in self._split_chain_into_builders(chain)
+            for builder in self._split_chain_into_builders(chain, seen or set())
             if builder.has_trained_response()
         ]
 

@@ -36,6 +36,13 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _TINKER_SDK_VERSION,
     _TINKER_STAINLESS_HEADERS,
     _warn_if_tokenizer_mismatched,
+    _decode_sequences,
+    _build_asample_payload,
+    _check_over_budget,
+    _build_sampling_session_body,
+    _INITIAL_RETRY_DELAY,
+    _MAX_RETRY_DELAY,
+    _RETRY_DELAY_RAMP,
 )
 
 if TYPE_CHECKING:
@@ -145,17 +152,7 @@ async def _tinker_get_sampling_session(
             raise RuntimeError(f"tinker create_session {r.status}: {(await r.text())[:300]}")
         session_id = (await r.json(content_type=None))["session_id"]
     # 4. create_sampling_session -> sampling_session_id (<session_id>:sample:<seq>)
-    # model_id (training step) wins when set; else base_model (served base).
-    # Mirrors mint's _mint_get_session — fixes the old tinker path that only ever
-    # sent base_model (the cfg carried model_id but never used it).
-    css_body: dict[str, Any] = {
-        "session_id": session_id, "sampling_session_seq_id": 0,
-        "type": "create_sampling_session",
-    }
-    if cfg_state.get("model_id"):
-        css_body["model_id"] = cfg_state["model_id"]
-    else:
-        css_body["base_model"] = cfg_state.get("base_model") or ""
+    css_body = _build_sampling_session_body(session_id, cfg_state)
     async with sess.post(f"{base}/create_sampling_session", json=css_body, headers=jwt_hdr) as r:
         if r.status >= 400:
             raise RuntimeError(f"tinker create_sampling_session {r.status}: {(await r.text())[:300]}")
@@ -186,54 +183,26 @@ async def call_tinker_sample(
     """
     logger = adapter.logger
     cfg = adapter.config.tinker
-    # base_url is the host root (e.g. .../services/tinker-prod); the 6 endpoints
-    # all live under /api/v1 (mirrors the official SDK's base_url convention).
     base = (cfg.base_url or "").rstrip("/") + "/api/v1"
-    sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
+    sp = _check_over_budget(prompt_ids, session, SamplingParams(), body, adapter, session_id)
     _warn_if_tokenizer_mismatched(adapter, session_id)
-    if over_budget:
-        logger.warning(
-            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
-            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
-        )
+    if sp is None:
         return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
 
-    # Per-sid protocol state (sampling_session_id + seq counter). The upstream
-    # sampling session holds cross-turn state, so concurrent sessions MUST be
-    # isolated (sharing would cross-contaminate / collide seq_ids). The JWT is
-    # adapter-level (api-key-scoped, has TTL, safe to share across sids).
     sid_state, sid_lock = adapter._tinker_session_state(session_id)
     async with sid_lock:
         seq_id = sid_state.get("seq_id", 0)
         sid_state["seq_id"] = seq_id + 1
 
-    # session built via _upstream_session
     async with _upstream_session(cfg.retrieve_timeout) as sess:
-        # JWT: adapter-level (shared across sids), fetched on first/stale, guarded
-        # by the adapter-level lock so concurrent first-turns don't double-fetch.
         jwt = await _tinker_get_jwt(sess, base, cfg.api_key or "",
                                     adapter._tinker_state, getattr(adapter, "_tinker_jwt_lock", None))
-        # sampling_session_id: per-sid (cross-turn upstream state), built on first
-        # turn for this sid; sid_lock already guards the seq_id race above, and
-        # _tinker_get_sampling_session is idempotent (re-checks sid_state).
         ssid = await _tinker_get_sampling_session(sess, base, jwt, adapter._tinker_state, sid_state)
         hdr = {**_TINKER_STAINLESS_HEADERS, "x-api-key": jwt,
                "x-tinker-sampling-backpressure": "1",
                "x-idempotency-key": f"stainless-python-retry-{uuid.uuid4().hex}",
                "x-stainless-retry-count": "0", "x-stainless-read-timeout": "60"}
-        # logprobs capture (unified cfg): capture_logprobs gates the per-position
-        # chosen-token prompt_logprobs; capture_prompt_topk is the prompt-side
-        # top-k. Was the inverted-default bool + topk_prompt_logprobs.
-        payload: dict[str, Any] = {
-            "num_samples": 1,
-            "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
-            "sampling_params": sp.to_mint(),
-            "sampling_session_id": ssid,
-            "seq_id": seq_id,
-            "prompt_logprobs": cfg.capture_logprobs,
-            "topk_prompt_logprobs": cfg.capture_prompt_topk if cfg.capture_logprobs else 0,
-            "type": "sample",
-        }
+        payload = _build_asample_payload(prompt_ids, sp, ssid, seq_id, cfg, chunks=chunks)
         async with sess.post(f"{base}/asample", json=to_wire(payload), headers=hdr) as r:
             if r.status >= 400:
                 text = await r.text()
@@ -247,21 +216,7 @@ async def call_tinker_sample(
             raise RuntimeError(f"tinker asample returned no request_id: {str(submit)[:200]}")
         data = await _tinker_retrieve_future(sess, base, hdr, rid, adapter=adapter, session_id=session_id)
 
-    seqs = data.get("sequences") or []
-    if not seqs:
-        raise RuntimeError(f"tinker future had no sequences: {str(data)[:200]}")
-    seq = seqs[0]
-    output_ids = [int(t) for t in (seq.get("tokens") or [])]
-    output_log_probs = [float(x) for x in (seq.get("logprobs") or [])]
-    if output_log_probs and len(output_log_probs) != len(output_ids):
-        logger.warning(
-            "[%s] sid=%s tinker tokens (%d) != logprobs (%d); dropping logprobs",
-            adapter.log_prefix, session_id, len(output_ids), len(output_log_probs),
-        )
-        output_log_probs = []
-    finish = {"length": "length", "stop": "stop", "abort": "abort"}.get(
-        seq.get("stop_reason") or "stop", seq.get("stop_reason") or "stop"
-    )
+    output_ids, output_log_probs, finish = _decode_sequences(data, adapter, session_id, "tinker")
     return TurnRecord(
         prompt_ids=list(prompt_ids),
         output_ids=output_ids,

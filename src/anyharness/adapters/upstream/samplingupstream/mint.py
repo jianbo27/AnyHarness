@@ -31,6 +31,13 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _DelegatingSamplingUpstream,
     _TINKER_SDK_VERSION,
     _warn_if_tokenizer_mismatched,
+    _decode_sequences,
+    _build_asample_payload,
+    _check_over_budget,
+    _build_sampling_session_body,
+    _INITIAL_RETRY_DELAY,
+    _MAX_RETRY_DELAY,
+    _RETRY_DELAY_RAMP,
 )
 
 if TYPE_CHECKING:
@@ -93,14 +100,7 @@ async def _mint_get_session(
             raise RuntimeError(f"mint create_session {r.status}: {(await r.text())[:300]}")
         session_id = (await r.json(content_type=None))["session_id"]
     # 2. create_sampling_session -> sampling_session_id (base_model loads the LoRA)
-    css_body: dict[str, Any] = {
-        "session_id": session_id, "sampling_session_seq_id": 0,
-        "type": "create_sampling_session",
-    }
-    if cfg_state.get("model_id"):
-        css_body["model_id"] = cfg_state["model_id"]
-    else:
-        css_body["base_model"] = cfg_state.get("base_model") or ""
+    css_body = _build_sampling_session_body(session_id, cfg_state)
     async with sess.post(f"{base}/api/v1/create_sampling_session", json=css_body, headers=hdr) as r:
         if r.status >= 400:
             raise RuntimeError(f"mint create_sampling_session {r.status}: {(await r.text())[:300]}")
@@ -144,21 +144,12 @@ async def call_mint_sample(
     cfg = adapter.config.mint
     base = (cfg.base_url or "").rstrip("/")
     api_key = cfg.api_key or ""
-    sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
+    sp = _check_over_budget(prompt_ids, session, SamplingParams(), body, adapter, session_id)
     _warn_if_tokenizer_mismatched(adapter, session_id)
-    if over_budget:
-        logger.warning(
-            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
-            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
-        )
+    if sp is None:
         return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
 
-    # Per-sid protocol state (sampling_session_id + seq counter). The upstream
-    # sampling session holds state across turns, so concurrent sessions MUST have
-    # their own (sharing would cross-contaminate sequences / collide seq_ids).
-    # cfg (model_id/base_model) stays adapter-level (read-only, shared).
-    # _mint_sessions + _mint_lock are created lazily by the adapter's
-    # _mint_session_state(sid) helper (test-monkeypatchable, no import cycle).
+    # Per-sid protocol state (sampling_session_id + seq counter).
     sid_state, lock = adapter._mint_session_state(session_id)
     async with lock:
         seq_id = sid_state.get("seq_id", 0)
@@ -168,26 +159,11 @@ async def call_mint_sample(
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
         headers["x-api-key"] = api_key
-    # session built via _upstream_session
 
     async with _upstream_session(cfg.retrieve_timeout) as sess:
-        # create_session + create_sampling_session run only on first turn; cached
-        # per sid afterwards (the upstream sampling session is per-sid).
         ssid = await _mint_get_session(sess, base, api_key, adapter._mint_state, sid_state)
         asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
-        # logprobs capture (unified cfg): capture_logprobs gates the per-position
-        # chosen-token prompt_logprobs; capture_prompt_topk is the prompt-side
-        # top-k (0 = just chosen). Was the inverted-default bool + topk_prompt_logprobs.
-        payload: dict[str, Any] = {
-            "num_samples": 1,
-            "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
-            "sampling_params": sp.to_mint(),
-            "sampling_session_id": ssid,
-            "seq_id": seq_id,
-            "prompt_logprobs": cfg.capture_logprobs,
-            "topk_prompt_logprobs": cfg.capture_prompt_topk if cfg.capture_logprobs else 0,
-            "type": "sample",
-        }
+        payload = _build_asample_payload(prompt_ids, sp, ssid, seq_id, cfg, chunks=chunks)
         async with sess.post(f"{base}/api/v1/asample", json=to_wire(payload), headers=asample_hdr) as r:
             if r.status >= 400:
                 text = await r.text()
@@ -204,23 +180,7 @@ async def call_mint_sample(
             sess, base, headers, request_id, adapter=adapter, session_id=session_id
         )
 
-    seqs = data.get("sequences") or []
-    if not seqs:
-        raise RuntimeError(f"mint future had no sequences: {str(data)[:200]}")
-    seq = seqs[0]
-    output_ids = [int(t) for t in (seq.get("tokens") or [])]
-    output_log_probs = [float(x) for x in (seq.get("logprobs") or [])]
-    # The server pairs these itself; a mismatch means a shape change we should not
-    # paper over, since record_turn asserts on it and training would consume it.
-    if output_log_probs and len(output_log_probs) != len(output_ids):
-        logger.warning(
-            "[%s] sid=%s mint tokens (%d) != logprobs (%d); dropping logprobs",
-            adapter.log_prefix, session_id, len(output_ids), len(output_log_probs),
-        )
-        output_log_probs = []
-    finish = {"length": "length", "stop": "stop", "abort": "abort"}.get(
-        seq.get("stop_reason") or "stop", seq.get("stop_reason") or "stop"
-    )
+    output_ids, output_log_probs, finish = _decode_sequences(data, adapter, session_id, "mint")
     return TurnRecord(
         prompt_ids=list(prompt_ids),
         output_ids=output_ids,

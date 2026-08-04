@@ -22,7 +22,7 @@ from aiohttp import web
 from anyharness.adapters.downstream.common import ToolMessage
 from anyharness.adapters.midstream import Reply, manager_finish_reason
 from anyharness.adapters.downstream import flatten_content, tool_call_dict
-from anyharness.adapters.wire_model import WireModel, wire_dumps
+from anyharness.adapters.wire_model import WireModel, to_wire, wire_dumps
 from anyharness.parsing import ParsedModelOutput
 
 
@@ -280,7 +280,10 @@ def _render_response(body: dict, blocks: list[dict], stop_reason: str, in_tok: i
         "type": "message",
         "role": "assistant",
         "model": body.get("model", "slime-actor"),
-        "content": blocks,
+        # blocks may be WireModel content blocks (upgraded by _parse_messages_json
+        # via block_from_dict); unwrap to plain dicts so web.json_response's
+        # json.dumps serializes them (a BaseModel is not JSON-serializable).
+        "content": to_wire(blocks),
         "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {"input_tokens": in_tok, "output_tokens": out_tok},

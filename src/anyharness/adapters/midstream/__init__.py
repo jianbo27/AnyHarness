@@ -569,12 +569,19 @@ class BaseAdapter:
         text = ""
         usage_out = 0
         content_blocks: list[dict] = []
+        # Forward the client's own credentials (Authorization / x-api-key /
+        # x-goog-api-key / anthropic-version / anthropic-beta) upstream so the
+        # messages endpoint can authenticate. inbound_auth is captured per-turn
+        # in _run_turn (NOT stashed on self._inbound_auth, which stays {} for
+        # concurrency safety); fall back to the instance attr only when the
+        # caller didn't pass one (mirrors the chat/responses paths at 670/772).
+        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
                 async with sess.post(
                     f"{upstream}/v1/messages",
-                    json=fwd_body,
-                    headers={"Content-Type": "application/json", **self._inbound_auth},
+                    json=to_wire(fwd_body),
+                    headers={"Content-Type": "application/json", **_auth},
                 ) as r:
                     if r.status >= 400:
                         detail = await r.text()

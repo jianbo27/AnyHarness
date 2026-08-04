@@ -167,7 +167,9 @@ def test_tinker_seq_id_increments_per_turn(monkeypatch):
         adapter = MetaAdapter(tokenizer=None, sglang_url=None)
         _run_tinker(monkeypatch, SETUP, prompt_ids=[1], adapter=adapter)
         _run_tinker(monkeypatch, SETUP, prompt_ids=[1], adapter=adapter)
-        assert adapter._tinker_state["seq_id"] == 2
+        # seq_id is per-sid (the upstream sampling session holds cross-turn state,
+        # so concurrent sessions are isolated); both turns used sid "tk-sid".
+        assert adapter._tinker_sessions["tk-sid"]["seq_id"] == 2
     finally:
         _restore_env(saved)
 

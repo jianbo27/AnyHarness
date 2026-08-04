@@ -383,7 +383,7 @@ def _pair_tool_call_ids(messages: list[dict]) -> None:
                     tm["name"] = tname
 
 
-def get_trajectory_messages(
+def peek_trajectory_messages(
     manager: Any,
     sid: str,
     *,
@@ -392,16 +392,17 @@ def get_trajectory_messages(
     extra_metadata: dict[str, Any] | None = None,
 ) -> list[Sample]:
     """Linearize ``manager``'s per-sid tree into message-level ``Sample`` objects
-    and consume the session.
+    **without consuming it** — the tree and turn count stay, so this can be
+    called repeatedly. :func:`get_trajectory_messages` is the destructive alias
+    (peek + pop the sid).
 
-    Mirrors :meth:`TrajectoryManager.get_trajectory`: walk every routing leaf
+    Mirrors :meth:`TrajectoryManager.peek_trajectory`: walk every routing leaf
     (``root.leaves()``, skipping the dummy root), follow ``path_from_root()``,
     and for each leaf chain collect ``node.message`` for every node whose
     message is set into an ordered ``messages`` list. One ``Sample`` is emitted
-    per leaf. The sid is popped from ``manager._trees`` / ``manager._turn_count``
-    afterwards (idempotent: a second call returns ``[]``).
+    per leaf.
 
-    Parity with the token path (:meth:`TrajectoryManager.get_trajectory`):
+    Parity with the token path (:meth:`TrajectoryManager.peek_trajectory`):
 
     * ``response_length`` counts the chain's generated assistant turns (nodes
       with ``turn is not None``). Each leaf is linearized independently, so a
@@ -510,11 +511,33 @@ def get_trajectory_messages(
             metadata=md,
         )
         samples.append(s)
+    return samples
 
+
+def get_trajectory_messages(
+    manager: Any,
+    sid: str,
+    *,
+    base_sample: Sample,
+    reward: float = 0.0,
+    extra_metadata: dict[str, Any] | None = None,
+) -> list[Sample]:
+    """Linearize ``manager``'s per-sid tree into message-level ``Sample`` objects
+    and **consume** the session (the sid is popped, so a second call returns
+    ``[]``).
+
+    Deprecated for non-destructive use: prefer :func:`peek_trajectory_messages`
+    (or ``BaseAdapter.export``, which peeks without dropping). Kept as the
+    terminal-consume primitive the existing callers/tests rely on; exactly
+    ``peek_trajectory_messages`` + pop the sid.
+    """
+    samples = peek_trajectory_messages(
+        manager, sid, base_sample=base_sample, reward=reward, extra_metadata=extra_metadata
+    )
     # idempotent consume, mirroring get_trajectory
     manager._trees.pop(sid, None)
     manager._turn_count.pop(sid, None)
     return samples
 
 
-__all__ = ["get_trajectory_messages", "anthropic_wire_to_sft"]
+__all__ = ["get_trajectory_messages", "peek_trajectory_messages", "anthropic_wire_to_sft"]

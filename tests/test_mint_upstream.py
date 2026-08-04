@@ -138,7 +138,9 @@ def test_mint_caches_sampling_session_across_turns(monkeypatch):
     assert _endpoints(fake2) == ["asample", "retrieve_future"], (
         "cached sampling_session must skip setup on turn 2")
     assert turn2.output_ids == LIVE_TOKENS
-    assert adapter._mint_state["seq_id"] == 2
+    # seq_id is per-sid (sampling_session holds cross-turn upstream state, so
+    # concurrent sessions are isolated); the two turns used sid "tk-sid".
+    assert adapter._mint_sessions["tk-sid"]["seq_id"] == 2
 
 
 def test_mint_asample_carries_backpressure_header(monkeypatch):

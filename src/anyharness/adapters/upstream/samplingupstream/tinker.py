@@ -67,25 +67,43 @@ class TinkerUpstream(_DelegatingSamplingUpstream):
         return TinkerUpStreamResponse(turn=turn)
 
 
-async def _tinker_get_session(
+async def _tinker_get_jwt(
     sess: aiohttp.ClientSession,
     base: str,
     api_key: str,
     state: dict,
-) -> tuple[str, str]:
-    """Return (jwt, sampling_session_id), building + caching them on first call.
+    lock: "asyncio.Lock | None",
+) -> str:
+    """Return the adapter-level cached JWT, fetching + caching on first/stale call.
 
-    Runs the 4 setup steps (client/config, auth/token, create_session,
-    create_sampling_session) only when the cached JWT is missing or stale. The
-    JWT comes from /auth/token (tml-key in, PJWT out); sampling_session_id from
-    /create_sampling_session (needs a service session_id from /create_session).
+    The JWT is api-key-scoped (tml-key in, PJWT out) and has a ~60min TTL, so it
+    is safe to share ACROSS sessions (it's not session-scoped state — it just
+    authenticates the adapter to the gateway). Cached adapter-level in ``state``
+    (``_tinker_state``); the optional ``lock`` guards the fetch against a
+    same-api-key race on the very first turn. Runs steps 1-2 (client/config +
+    auth/token) only when the JWT is missing or older than the refresh window.
     """
     jwt = state.get("jwt")
-    # 50min guard inside the ~60min JWT TTL.
     if jwt and (time.time() - state.get("jwt_obtained_at", 0)) < _TINKER_JWT_REFRESH_SECS:
-        ssid = state.get("sampling_session_id")
-        if ssid:
-            return jwt, ssid
+        return jwt
+    if lock is not None:
+        async with lock:
+            # re-check after acquiring (another coroutine may have fetched it)
+            jwt = state.get("jwt")
+            if jwt and (time.time() - state.get("jwt_obtained_at", 0)) < _TINKER_JWT_REFRESH_SECS:
+                return jwt
+            jwt = await _tinker_fetch_jwt(sess, base, api_key)
+            state["jwt"] = jwt
+            state["jwt_obtained_at"] = time.time()
+            return jwt
+    jwt = await _tinker_fetch_jwt(sess, base, api_key)
+    state["jwt"] = jwt
+    state["jwt_obtained_at"] = time.time()
+    return jwt
+
+
+async def _tinker_fetch_jwt(sess: aiohttp.ClientSession, base: str, api_key: str) -> str:
+    """Steps 1-2: client/config (gateway expects it) + auth/token (tml-key -> PJWT)."""
     base_hdr = {**_TINKER_STAINLESS_HEADERS, "x-api-key": api_key}
     # 1. client/config (no-op for us, but the gateway expects it; some flows
     #    reject asample as "outdated" if client/config was never called this run)
@@ -97,7 +115,26 @@ async def _tinker_get_session(
     async with sess.post(f"{base}/auth/token", json={}, headers=base_hdr) as r:
         if r.status >= 400:
             raise RuntimeError(f"tinker auth/token {r.status}: {(await r.text())[:300]}")
-        jwt = (await r.json(content_type=None))["jwt"]
+        return (await r.json(content_type=None))["jwt"]
+
+
+async def _tinker_get_sampling_session(
+    sess: aiohttp.ClientSession,
+    base: str,
+    jwt: str,
+    cfg_state: dict,
+    sid_state: dict,
+) -> str:
+    """Return the per-sid cached sampling_session_id, building it on first call.
+
+    Steps 3-4 (create_session -> service session_id; create_sampling_session ->
+    sampling_session_id). The sampling session holds cross-turn state upstream,
+    so it MUST be per-sid (``sid_state``); concurrent sessions sharing one would
+    cross-contaminate sequences / collide seq_ids. ``cfg_state`` carries the
+    adapter-level base_model (read-only, shared)."""
+    ssid = sid_state.get("sampling_session_id")
+    if ssid:
+        return ssid
     jwt_hdr = {**_TINKER_STAINLESS_HEADERS, "x-api-key": jwt}
     # 3. create_session -> service session_id
     async with sess.post(f"{base}/create_session", json={
@@ -109,15 +146,13 @@ async def _tinker_get_session(
     # 4. create_sampling_session -> sampling_session_id (<session_id>:sample:<seq>)
     async with sess.post(f"{base}/create_sampling_session", json={
         "session_id": session_id, "sampling_session_seq_id": 0,
-        "base_model": state["base_model"], "type": "create_sampling_session"},
+        "base_model": cfg_state["base_model"], "type": "create_sampling_session"},
         headers=jwt_hdr) as r:
         if r.status >= 400:
             raise RuntimeError(f"tinker create_sampling_session {r.status}: {(await r.text())[:300]}")
         ssid = (await r.json(content_type=None))["sampling_session_id"]
-    state["jwt"] = jwt
-    state["jwt_obtained_at"] = time.time()
-    state["sampling_session_id"] = ssid
-    return jwt, ssid
+    sid_state["sampling_session_id"] = ssid
+    return ssid
 
 
 async def call_tinker_sample(
@@ -154,15 +189,25 @@ async def call_tinker_sample(
         )
         return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length")
 
-    # Per-adapter cached protocol state (JWT + sampling_session_id + seq counter).
-    st = adapter._tinker_state  # populated by _build_upstream on construction
-    seq_id = st.get("seq_id", 0)
-    st["seq_id"] = seq_id + 1
+    # Per-sid protocol state (sampling_session_id + seq counter). The upstream
+    # sampling session holds cross-turn state, so concurrent sessions MUST be
+    # isolated (sharing would cross-contaminate / collide seq_ids). The JWT is
+    # adapter-level (api-key-scoped, has TTL, safe to share across sids).
+    sid_state, sid_lock = adapter._tinker_session_state(session_id)
+    async with sid_lock:
+        seq_id = sid_state.get("seq_id", 0)
+        sid_state["seq_id"] = seq_id + 1
 
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
     async with aiohttp.ClientSession(timeout=timeout) as sess:
-        # Steps 1-4 run only on first turn / JWT refresh; cached after.
-        jwt, ssid = await _tinker_get_session(sess, base, cfg.api_key or "", st)
+        # JWT: adapter-level (shared across sids), fetched on first/stale, guarded
+        # by the adapter-level lock so concurrent first-turns don't double-fetch.
+        jwt = await _tinker_get_jwt(sess, base, cfg.api_key or "",
+                                    adapter._tinker_state, getattr(adapter, "_tinker_jwt_lock", None))
+        # sampling_session_id: per-sid (cross-turn upstream state), built on first
+        # turn for this sid; sid_lock already guards the seq_id race above, and
+        # _tinker_get_sampling_session is idempotent (re-checks sid_state).
+        ssid = await _tinker_get_sampling_session(sess, base, jwt, adapter._tinker_state, sid_state)
         hdr = {**_TINKER_STAINLESS_HEADERS, "x-api-key": jwt,
                "x-tinker-sampling-backpressure": "1",
                "x-idempotency-key": f"stainless-python-retry-{uuid.uuid4().hex}",
@@ -247,4 +292,5 @@ async def _tinker_retrieve_future(
         delay = min(delay * 1.5, 5.0)
 
 
-__all__ = ["TinkerUpstream", "call_tinker_sample", "_tinker_get_session", "_tinker_retrieve_future"]
+__all__ = ["TinkerUpstream", "call_tinker_sample", "_tinker_get_jwt",
+           "_tinker_get_sampling_session", "_tinker_retrieve_future"]

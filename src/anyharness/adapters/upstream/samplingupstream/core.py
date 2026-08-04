@@ -311,6 +311,11 @@ _TINKER_STAINLESS_HEADERS = {
 # Refresh the JWT well inside its ~60min TTL to avoid a race at the boundary.
 _TINKER_JWT_REFRESH_SECS = 3000  # 50min
 
+# Retry/backoff constants shared by mint + tinker retrieve_future polling.
+_INITIAL_RETRY_DELAY = 0.5  # seconds
+_MAX_RETRY_DELAY = 5.0       # seconds
+_RETRY_DELAY_RAMP = 1.5      # delay *= ramp each iteration, capped at max
+
 
 __all__ = [
     "Session",

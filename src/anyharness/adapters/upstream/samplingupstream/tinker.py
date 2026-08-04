@@ -283,9 +283,15 @@ async def _tinker_retrieve_future(
     TM's response carries ``sequences`` at the TOP LEVEL (not nested under
     ``sample_output``); a reply without ``sequences`` means not-ready yet, so
     back off and retry until the deadline.
+
+    Uses the shared retry constants (_INITIAL_RETRY_DELAY/_MAX_RETRY_DELAY/
+    _RETRY_DELAY_RAMP) from core.py — was copy-pasted with mint's identical loop.
     """
+    from anyharness.adapters.upstream.samplingupstream.core import (
+        _INITIAL_RETRY_DELAY, _MAX_RETRY_DELAY, _RETRY_DELAY_RAMP,
+    )
     poll_timeout = adapter.config.tinker.retrieve_timeout
-    delay, waited = 0.5, 0.0
+    delay, waited = _INITIAL_RETRY_DELAY, 0.0
     while True:
         async with sess.post(
             f"{base}/retrieve_future", json={"request_id": request_id}, headers=headers
@@ -300,7 +306,7 @@ async def _tinker_retrieve_future(
             raise RuntimeError(f"tinker future {request_id} not ready after {poll_timeout}s")
         await asyncio.sleep(delay)
         waited += delay
-        delay = min(delay * 1.5, 5.0)
+        delay = min(delay * _RETRY_DELAY_RAMP, _MAX_RETRY_DELAY)
 
 
 __all__ = ["TinkerUpstream", "call_tinker_sample", "_tinker_get_jwt",

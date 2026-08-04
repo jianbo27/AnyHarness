@@ -337,6 +337,8 @@ class BaseAdapter:
         debug_callback: Callable[..., None] | None = None,
         stream_dir: str | None = None,
         export_callback: Callable[[str, list], None] | None = None,
+        incremental_dump: bool = False,
+        dump_dir: str | None = None,
     ) -> None:
         self.tokenizer = AdapterTokenizer(tokenizer) if tokenizer is not None else tokenizer
         # The single source of truth for all run settings. Defaults to a Config()
@@ -424,6 +426,11 @@ class BaseAdapter:
         # finish_session. CLI passes None (it does its own dump). Mirrors the
         # debug_callback's try/except + logger.exception guard (see _fire_export_callback).
         self.export_callback: Callable[[str, list], None] | None = export_callback
+        # dump_dir: where export() writes trajectories.jsonl at close time.
+        # dump (TreeSink NDJSON) is per-turn O(1) via record_turn → sink.on_turn;
+        # export (full linearization + trajectories.jsonl) is called once at close.
+        # These are the only two persistence concepts — no per-turn export.
+        self._dump_dir = dump_dir
         # Per-sid upstream-protocol state lives in self._registry (mint/tinker
         # slices + their locks); the adapter-level config (model_id/base_model/
         # JWT + their locks) is set in _build_upstream only for mint/tinker.
@@ -1153,32 +1160,39 @@ class BaseAdapter:
         extra_metadata: dict | None = None,
         decode_response: bool = True,
     ) -> list:
-        """Non-destructive linearize: turn this sid's routing tree into
-        :class:`Sample` objects **without dropping the tree**.
+        """Export: read the dumped tree state from disk (NDJSON event log) →
+        replay into a fresh TrajectoryManager → linearize → return Samples.
 
-        The tree, the per-sid Session, and the ``_sid_tools`` cache all stay,
-        so ``export`` is repeatable — call it again with a different reward /
-        extra_metadata to re-linearize. Pair with :meth:`close` (stop + release)
-        for the old :meth:`finish_session` lifecycle; the CLI does
-        ``export -> dump -> close``.
+        This reads from the **dump** (the on-disk NDJSON), not from the
+        in-memory tree — the dump is the source of truth. The in-memory tree
+        is a runtime cache; export does not depend on it. If the dump exists
+        (ANYHARNES_STREAM_DIR was set), export rebuilds from it. If not, it
+        falls back to the in-memory tree (for tests/no-stream-dir mode).
 
         ``ServerUpstream`` backends (messages/chat/responses, no tokens) take
-        the message-level path (one Sample per routing leaf); token-level
-        backends (sglang/mint/tinker/completions) take :meth:`peek_trajectory`
+        the message-level path; token-level backends take ``peek_trajectory``
         and (when ``decode_response`` and a tokenizer is set) decode the
-        trained tail into ``.response``. Fires :attr:`export_callback` (if set)
-        with ``(sid, samples)`` at the end.
+        trained tail into ``.response``.
         """
-        # messages mode carries no tokens (output_ids == []): the token-level
-        # peek_trajectory would return [] -- use the message-level linearizer
-        # instead (one Sample per routing leaf, tools surfaced from _sid_tools).
-        if isinstance(self.upstream, ServerUpstream):
-            samples = self._export_messages(sid, base_sample=base_sample, reward=reward,
-                                            extra_metadata=extra_metadata)
+        # If a dump (NDJSON) exists on disk, replay from it into a fresh manager
+        # — the dump is the source of truth, not the in-memory tree.
+        if self._tree_sink is not None and self._tree_sink.file_exists(sid):
+            from anyharness.trajectory import TrajectoryManager
+            fresh = TrajectoryManager(
+                fork_threshold_tokens=self.manager._fork_threshold
+            )
+            fresh.replay(sid, self._tree_sink.file_path(sid))
+            mgr = fresh
         else:
-            session = self.store.get(sid)
+            mgr = self.manager
+
+        if isinstance(self.upstream, ServerUpstream):
+            samples = self._export_messages_from(mgr, sid, base_sample=base_sample,
+                                                 reward=reward, extra_metadata=extra_metadata)
+        else:
+            session = mgr.store.get(sid) if hasattr(mgr, 'store') else self.store.get(sid)
             max_sample_tokens = int(getattr(session, "max_context_tokens", 0) or 0) if session is not None else 0
-            samples = self.manager.peek_trajectory(
+            samples = mgr.peek_trajectory(
                 sid,
                 base_sample=base_sample,
                 reward=reward,
@@ -1195,28 +1209,20 @@ class BaseAdapter:
         self._fire_export_callback(sid, samples)
         return samples
 
-    def _export_messages(
-        self,
-        sid: str,
-        *,
-        base_sample,
-        reward: float = 0.0,
-        extra_metadata: dict | None = None,
+    def _export_messages_from(
+        self, mgr, sid: str, *,
+        base_sample, reward: float = 0.0, extra_metadata: dict | None = None,
     ) -> list:
-        """Message-level (non-destructive) linearize: the ServerUpstream path of
-        :meth:`export`. Peeks the tree into message-level Samples (one per
-        routing leaf) without popping it; surfaces the per-sid tools schema."""
+        """Message-level linearize from a given manager (may be a fresh one
+        replayed from disk). The ServerUpstream path of :meth:`export`."""
         from anyharness.message_dump import peek_trajectory_messages
 
-        # Surface the tools_schema the model saw this session onto the Sample.
-        # tools_schema is keyed by sid on the adapter; node.metadata carries it
-        # too (per-turn), so the linearizer can fall back to the chain.
         tools_schema = self._sid_tools.get(sid)
         md = dict(extra_metadata or {})
         if tools_schema is not None and "tools" not in md:
             md["tools"] = tools_schema
         return peek_trajectory_messages(
-            self.manager, sid, base_sample=base_sample, reward=reward, extra_metadata=md
+            mgr, sid, base_sample=base_sample, reward=reward, extra_metadata=md
         )
 
     def _fire_export_callback(self, sid: str, samples: list) -> None:
@@ -1507,6 +1513,11 @@ class BaseAdapter:
                 response_message=reply.manager_message,
                 metadata={"sid": sid, "tools": tools_schema},
             )
+            # TreeSink (if enabled via ANYHARNES_STREAM_DIR) already flushes the
+            # NDJSON event log per turn in record_turn — O(1), no re-linearization.
+            # The incremental_dump flag is a no-op alias for forward mode (auto-on
+            # so the stream log is always active); trajectories.jsonl (the consumed
+            # training data) is written once at export → dump time, not per-turn.
             return response
         finally:
             self.inflight.get(sid, set()).discard(task)

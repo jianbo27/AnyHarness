@@ -244,9 +244,17 @@ async def _mint_retrieve_future(
     or (b) a 408 ``{"type":"try_again","retry_after_s":N}`` (Mint-style — the
     gateway signals pending with 408, not 200). Both mean back off and retry.
     Any other >=400 status is a real error.
+
+    Uses the shared retry constants (_INITIAL_RETRY_DELAY/_MAX_RETRY_DELAY/
+    _RETRY_DELAY_RAMP) from core.py — was copy-pasted with tinker's identical loop.
+    The Mint-specific 408/try_again signal with retry_after_s honoring is kept
+    inline (tinker doesn't have that signal).
     """
+    from anyharness.adapters.upstream.samplingupstream.core import (
+        _INITIAL_RETRY_DELAY, _MAX_RETRY_DELAY, _RETRY_DELAY_RAMP,
+    )
     poll_timeout = adapter.config.mint.retrieve_timeout
-    delay, waited = 0.5, 0.0
+    delay, waited = _INITIAL_RETRY_DELAY, 0.0
     while True:
         async with sess.post(
             f"{base}/api/v1/retrieve_future", json={"request_id": request_id}, headers=headers
@@ -257,8 +265,9 @@ async def _mint_retrieve_future(
                 retry_after = float(data.get("retry_after_s") or delay) if isinstance(data, dict) else delay
                 if waited >= poll_timeout:
                     raise RuntimeError(f"mint future {request_id} not ready after {poll_timeout}s")
-                await asyncio.sleep(min(retry_after, 5.0))
-                waited += min(retry_after, 5.0)
+                sleep_for = min(retry_after, _MAX_RETRY_DELAY)
+                await asyncio.sleep(sleep_for)
+                waited += sleep_for
                 continue
             if r.status >= 400:
                 text = await r.text()
@@ -269,7 +278,7 @@ async def _mint_retrieve_future(
             raise RuntimeError(f"mint future {request_id} not ready after {poll_timeout}s")
         await asyncio.sleep(delay)
         waited += delay
-        delay = min(delay * 1.5, 5.0)  # ramp down polling pressure on long generations
+        delay = min(delay * _RETRY_DELAY_RAMP, _MAX_RETRY_DELAY)
 
 
 __all__ = ["MintUpstream", "call_mint_sample", "_mint_get_session", "_mint_retrieve_future"]

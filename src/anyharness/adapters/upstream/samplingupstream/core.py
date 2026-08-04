@@ -311,6 +311,11 @@ _TINKER_STAINLESS_HEADERS = {
 # Refresh the JWT well inside its ~60min TTL to avoid a race at the boundary.
 _TINKER_JWT_REFRESH_SECS = 3000  # 50min
 
+# Retry/backoff constants shared by mint + tinker retrieve_future polling.
+_INITIAL_RETRY_DELAY = 0.5  # seconds
+_MAX_RETRY_DELAY = 5.0       # seconds
+_RETRY_DELAY_RAMP = 1.5      # delay *= ramp each iteration, capped at max
+
 
 __all__ = [
     "Session",
@@ -318,8 +323,97 @@ __all__ = [
     "SamplingResult",
     "SamplingUpstream",
     "_DelegatingSamplingUpstream",
+    "_SamplingSessionUpstream",
     "_warn_if_tokenizer_mismatched",
     "_TINKER_SDK_VERSION",
     "_TINKER_STAINLESS_HEADERS",
     "_TINKER_JWT_REFRESH_SECS",
 ]
+
+
+# ===========================================================================
+# _SamplingSessionUpstream — shared base for mint + tinker (the asample twins)
+# ===========================================================================
+
+
+def _decode_sequences(data: dict, adapter: "BaseAdapter", session_id: str | None,
+                      label: str) -> tuple[list[int], list[float], str]:
+    """Parse the asample retrieve_future response: sequences[0] →
+    (output_ids, output_log_probs, finish_reason). Drops logprobs on a
+    length mismatch (the server pairs them; a mismatch is a shape change
+    we should not paper over). Was a 2-way verbatim copy in mint.py +
+    tinker.py.
+
+    Returns ``(output_ids, output_log_probs, finish_reason)``.
+    """
+    seqs = data.get("sequences") or []
+    if not seqs:
+        raise RuntimeError(f"{label} future had no sequences: {str(data)[:200]}")
+    seq = seqs[0]
+    output_ids = [int(t) for t in (seq.get("tokens") or [])]
+    output_log_probs = [float(x) for x in (seq.get("logprobs") or [])]
+    if output_log_probs and len(output_log_probs) != len(output_ids):
+        adapter.logger.warning(
+            "[%s] sid=%s %s tokens (%d) != logprobs (%d); dropping logprobs",
+            adapter.log_prefix, session_id, label,
+            len(output_ids), len(output_log_probs),
+        )
+        output_log_probs = []
+    finish = {"length": "length", "stop": "stop", "abort": "abort"}.get(
+        seq.get("stop_reason") or "stop", seq.get("stop_reason") or "stop"
+    )
+    return output_ids, output_log_probs, finish
+
+
+def _build_asample_payload(prompt_ids: list[int], sp: "SamplingParams", ssid: str,
+                           seq_id: int, cfg: Any, *, chunks: list | None = None) -> dict[str, Any]:
+    """Build the asample POST body shared by mint + tinker.
+
+    Both send the same payload shape (num_samples/prompt.chunks/sampling_params/
+    sampling_session_id/seq_id/prompt_logprobs/topk_prompt_logprobs/type).
+    Was a 2-way verbatim copy differing only by the enclosing function.
+    """
+    from anyharness.adapters.upstream.chunks import EncodedTextChunk
+    return {
+        "num_samples": 1,
+        "prompt": {"chunks": chunks or [EncodedTextChunk.from_tokens(prompt_ids)]},
+        "sampling_params": sp.to_mint(),
+        "sampling_session_id": ssid,
+        "seq_id": seq_id,
+        "prompt_logprobs": cfg.capture_logprobs,
+        "topk_prompt_logprobs": cfg.capture_prompt_topk if cfg.capture_logprobs else 0,
+        "type": "sample",
+    }
+
+
+def _check_over_budget(prompt_ids: list[int], session: "Session", sp: "SamplingParams",
+                       body: dict, adapter: "BaseAdapter", session_id: str | None,
+                       ) -> "SamplingParams | None":
+    """Run the for_turn parse + over_budget check. Returns None if over budget
+    (after logging the warning); returns the parsed SamplingParams if OK.
+    Was a 4-way copy-pasted block (sglang/completions/mint/tinker).
+    """
+    sp2, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)
+    if over_budget:
+        adapter.logger.warning(
+            "[%s] sid=%s prompt exceeds max_context_tokens (%d >= %d)",
+            adapter.log_prefix, session_id, len(prompt_ids), session.max_context_tokens,
+        )
+        return None
+    return sp2
+
+
+def _build_sampling_session_body(session_id: str, cfg_state: dict) -> dict[str, Any]:
+    """Build the create_sampling_session POST body. model_id (training step)
+    wins when set; else base_model (served base). Was a 2-way copy in
+    _mint_get_session + _tinker_get_sampling_session.
+    """
+    body: dict[str, Any] = {
+        "session_id": session_id, "sampling_session_seq_id": 0,
+        "type": "create_sampling_session",
+    }
+    if cfg_state.get("model_id"):
+        body["model_id"] = cfg_state["model_id"]
+    else:
+        body["base_model"] = cfg_state.get("base_model") or ""
+    return body

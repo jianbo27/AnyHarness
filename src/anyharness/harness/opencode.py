@@ -31,7 +31,9 @@ class OpencodeHarness(Harness):
     name = "opencode"
 
     def __init__(self, *, model: str | None = None) -> None:
-        self.model = model or os.environ.get("OPENCODE_MODEL", "qwen3-9b")
+        from .harness_config import harness_config_for
+        self.config = harness_config_for("opencode")
+        self.model = model or self.config.model
 
     async def write_config(self, workdir: str, adapter_url: str, session_id: str) -> None:
         """Write workdir/opencode.json with an `ah` provider pointing at the adapter.
@@ -67,7 +69,7 @@ class OpencodeHarness(Harness):
             logger.warning("opencode write_config failed (continuing)")
 
     def build_command(self, prompt: str, harness_args: tuple[str, ...] = ()) -> str:
-        opencode_bin = os.environ.get("OPENCODE_BIN", "opencode")
+        opencode_bin = self.config.bin_path()
         cmd = (
             f"{shlex.quote(opencode_bin)} run --model ah/{shlex.quote(self.model)} "
             f"{shlex.quote(prompt)}"

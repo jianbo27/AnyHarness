@@ -29,8 +29,10 @@ class PiHarness(Harness):
     name = "pi"
 
     def __init__(self, *, model: str | None = None, api: str | None = None) -> None:
-        self.model = model or os.environ.get("PI_MODEL", "qwen3-9b")
-        self.api = api or os.environ.get("PI_API", "anthropic-messages")
+        from .harness_config import harness_config_for
+        self.config = harness_config_for("pi")
+        self.model = model or self.config.model
+        self.api = api or self.config.api
 
     async def write_config(self, workdir: str, adapter_url: str, session_id: str) -> None:
         """Write ~/.pi/agent/models.json with an ah-messages provider.
@@ -67,7 +69,7 @@ class PiHarness(Harness):
             logger.warning("pi write_config failed (continuing)")
 
     def build_command(self, prompt: str, harness_args: tuple[str, ...] = ()) -> str:
-        pi_bin = os.environ.get("PI_BIN", "pi")
+        pi_bin = self.config.bin_path()
         cmd = (
             f"{shlex.quote(pi_bin)} -p --offline --provider ah-messages "
             f"--model {shlex.quote(self.model)} --no-session "

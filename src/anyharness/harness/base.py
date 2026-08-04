@@ -48,9 +48,15 @@ class Harness(abc.ABC):
     Subclasses implement :meth:`write_config`, :meth:`build_command`, and
     :meth:`build_env`; :meth:`run` is concrete and does the subprocess spawn +
     timed wait.
+
+    ``config`` (:class:`~anyharness.harness.harness_config.HarnessConfig`) holds
+    the harness's model + binary path, read once from env. Subclass ctors accept
+    optional ``model``/``api`` overrides (for tests); the config is the fallback.
     """
 
     name: str = "harness"
+    # The HarnessConfig for this harness; set by the subclass ctor (or build_harness).
+    config: "HarnessConfig | None" = None
 
     @abc.abstractmethod
     async def write_config(self, workdir: str, adapter_url: str, session_id: str) -> None:

@@ -333,39 +333,6 @@ def _upstream_session(retrieve_timeout: float) -> "aiohttp.ClientSession":
     )
 
 
-async def _poll_future(
-    sess: "aiohttp.ClientSession",
-    retrieve_url: str,
-    request_id: str,
-    *,
-    poll_timeout: float,
-    is_pending: "Callable[[dict], bool]",
-) -> dict:
-    """Poll a retrieve_future endpoint until the result is ready or deadline.
-
-    Unified polling loop for mint + tinker (were 2 near-identical copies).
-    Exponential backoff: delay starts at _INITIAL_RETRY_DELAY, ramps by
-    _RETRY_DELAY_RAMP each iteration, capped at _MAX_RETRY_DELAY.
-
-    ``is_pending(data)`` returns True when the response means "not ready yet"
-    (mint checks for ``type=="try_again"`` or 408; tinker checks for missing
-    ``sequences``). Returns the final data dict when ready.
-    """
-    delay, waited = _INITIAL_RETRY_DELAY, 0.0
-    while True:
-        async with sess.post(retrieve_url, json={"request_id": request_id}) as r:
-            data = await r.json(content_type=None)
-        if not is_pending(data):
-            return data
-        if waited >= poll_timeout:
-            raise RuntimeError(
-                f"retrieve_future {request_id} not ready after {poll_timeout:.0f}s"
-            )
-        await asyncio.sleep(delay)
-        waited += delay
-        delay = min(delay * _RETRY_DELAY_RAMP, _MAX_RETRY_DELAY)
-
-
 __all__ = [
     "Session",
     "SamplingParams",

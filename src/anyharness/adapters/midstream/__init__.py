@@ -38,6 +38,7 @@ from anyharness.adapters.types import (
     make_downstream_request,
 )
 from anyharness.adapters.upstream import (
+    _upstream_session,
     Session,
     SamplingParams,
     SamplingResult,
@@ -534,7 +535,7 @@ class BaseAdapter:
             if tools_schema:
                 payload["tools"] = tools_schema
             try:
-                async with aiohttp.ClientSession() as sess:
+                async with _upstream_session(30.0) as sess:
                     async with sess.post(
                         f"{url}{path}", json=to_wire(payload),
                         headers={"Content-Type": "application/json", **self._inbound_auth},
@@ -691,7 +692,7 @@ class BaseAdapter:
             thinking["display"] = "summarized"
         elif fwd_body.get("thinking") is None and isinstance(fwd_body.get("messages"), list):
             fwd_body["thinking"] = {"type": "adaptive", "display": "summarized"}
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=self.config.messages.retrieve_timeout)
+        # session built via _upstream_session below
         finish_reason = "stop"
         text = ""
         usage_out = 0
@@ -704,7 +705,7 @@ class BaseAdapter:
         # caller didn't pass one (mirrors the chat/responses paths at 670/772).
         _auth = _resolve_auth(inbound_auth, self._inbound_auth)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with _upstream_session(self.config.messages.retrieve_timeout) as sess:
                 async with sess.post(
                     f"{upstream}/v1/messages",
                     json=to_wire(fwd_body),
@@ -824,9 +825,9 @@ class BaseAdapter:
         extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
+        # session built via _upstream_session below
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with _upstream_session(cfg.retrieve_timeout) as sess:
                 async with sess.post(f"{base_url}/chat/completions", json=to_wire(payload), headers=headers) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
@@ -936,8 +937,8 @@ class BaseAdapter:
         extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
+        # session built via _upstream_session below
+        async with _upstream_session(cfg.retrieve_timeout) as sess:
             async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
                 if resp.status >= 400:
                     text = await resp.text()

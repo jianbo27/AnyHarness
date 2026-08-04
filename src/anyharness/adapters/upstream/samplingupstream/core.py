@@ -311,6 +311,64 @@ _TINKER_STAINLESS_HEADERS = {
 # Refresh the JWT well inside its ~60min TTL to avoid a race at the boundary.
 _TINKER_JWT_REFRESH_SECS = 3000  # 50min
 
+# Retry/backoff constants shared by mint + tinker retrieve_future polling.
+# Were copy-pasted in both backends; centralizing here so changes are one-edit.
+_INITIAL_RETRY_DELAY = 0.5  # seconds
+_MAX_RETRY_DELAY = 5.0       # seconds
+_RETRY_DELAY_RAMP = 1.5      # delay *= ramp each iteration, capped at max
+
+
+def _upstream_session(retrieve_timeout: float) -> "aiohttp.ClientSession":
+    """Build an aiohttp ClientSession with the unified timeout pattern.
+
+    All upstream HTTP calls (sglang/completions/mint/tinker/chat/responses/messages)
+    used the same ``ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)``
+    pattern — copy-pasted 8 times. This is the one factory; the two outliers (the
+    tokenize-fallback session that had NO timeout — a latent hang bug; the abort
+    session with a hardcoded 5s) are handled by their callers.
+    """
+    import aiohttp
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=None, sock_read=retrieve_timeout)
+    )
+
+
+async def _poll_future(
+    sess: "aiohttp.ClientSession",
+    retrieve_url: str,
+    request_id: str,
+    *,
+    poll_timeout: float,
+    is_pending: "Callable[[dict], bool]",
+) -> dict:
+    """Poll a retrieve_future endpoint until the result is ready or deadline.
+
+    Unified polling loop for mint + tinker (were 2 near-identical copies).
+    Exponential backoff: delay starts at _INITIAL_RETRY_DELAY, ramps by
+    _RETRY_DELAY_RAMP each iteration, capped at _MAX_RETRY_DELAY.
+
+    ``is_pending(data)`` returns True when the response means "not ready yet"
+    (mint checks for ``type=="try_again"`` or 408; tinker checks for missing
+    ``sequences``). Returns the final data dict when ready.
+    """
+    import aiohttp as _aiohttp
+    delay, waited = _INITIAL_RETRY_DELAY, 0.0
+    while True:
+        async with sess.post(retrieve_url, json={"request_id": request_id}) as r:
+            if r.status == 408:
+                data = await r.json(content_type=None)
+            else:
+                data = await r.json(content_type=None)
+        if not is_pending(data):
+            return data
+        if waited >= poll_timeout:
+            raise RuntimeError(
+                f"retrieve_future {request_id} not ready after {poll_timeout:.0f}s"
+            )
+        await asyncio.sleep(delay)
+        waited += delay
+        delay = min(delay * _RETRY_DELAY_RAMP, _MAX_RETRY_DELAY)
+
 
 __all__ = [
     "Session",

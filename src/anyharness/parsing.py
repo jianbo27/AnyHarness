@@ -79,10 +79,9 @@ def parse_tool_uses(
             except Exception:
                 logger.exception("[agent.parsing] sglang tool-call parsing failed; falling back")
         for c in calls:
-            try:
-                args = json.loads(c.parameters or "{}")
-            except json.JSONDecodeError:
-                args = {"_raw_arguments": c.parameters}
+            from anyharness.adapters.downstream.tools import parse_tool_args
+            args = parse_tool_args(c.parameters)
+            if "_raw" in args:
                 ill_formed = True
             tool_uses.append({"name": c.name or "tool", "input": args})
 

@@ -419,6 +419,18 @@ class BaseAdapter:
             mgr_kwargs["sink"] = self._tree_sink
         self.manager = TrajectoryManager(**mgr_kwargs)
 
+        # Persistence: one owner for dump (TreeSink NDJSON, per-turn O(1)) +
+        # export (read dump from disk → replay → linearize → Samples).
+        from anyharness.persistence import TrajectoryPersistence
+        self._persistence = TrajectoryPersistence(
+            stream_dir=stream_dir,
+            fsync=os.environ.get("ANYHARNES_STREAM_FSYNC", "") == "1",
+            fork_threshold=self.manager._fork_threshold,
+            upstream_is_server=isinstance(self.upstream, ServerUpstream),
+            tokenizer=self.tokenizer,
+            export_callback=export_callback,
+        )
+
         self.debug_callback: Callable[..., None] | None = debug_callback
         # Optional non-destructive export hook: fired at the end of export(sid)
         # with (sid, samples) so programmatic callers (RL loops using anyharness
@@ -1160,81 +1172,21 @@ class BaseAdapter:
         extra_metadata: dict | None = None,
         decode_response: bool = True,
     ) -> list:
-        """Export: read the dumped tree state from disk (NDJSON event log) →
-        replay into a fresh TrajectoryManager → linearize → return Samples.
+        """Export: delegates to :class:`TrajectoryPersistence`.
 
-        This reads from the **dump** (the on-disk NDJSON), not from the
-        in-memory tree — the dump is the source of truth. The in-memory tree
-        is a runtime cache; export does not depend on it. If the dump exists
-        (ANYHARNES_STREAM_DIR was set), export rebuilds from it. If not, it
-        falls back to the in-memory tree (for tests/no-stream-dir mode).
-
-        ``ServerUpstream`` backends (messages/chat/responses, no tokens) take
-        the message-level path; token-level backends take ``peek_trajectory``
-        and (when ``decode_response`` and a tokenizer is set) decode the
-        trained tail into ``.response``.
+        Reads the dump from disk → replays into a fresh TrajectoryManager →
+        linearizes → returns Samples. Does NOT depend on the in-memory tree.
+        Falls back to the in-memory tree when no dump exists (tests).
         """
-        # If a dump (NDJSON) exists on disk, replay from it into a fresh manager
-        # — the dump is the source of truth, not the in-memory tree.
-        if self._tree_sink is not None and self._tree_sink.file_exists(sid):
-            from anyharness.trajectory import TrajectoryManager
-            fresh = TrajectoryManager(
-                fork_threshold_tokens=self.manager._fork_threshold
-            )
-            fresh.replay(sid, self._tree_sink.file_path(sid))
-            mgr = fresh
-        else:
-            mgr = self.manager
-
-        if isinstance(self.upstream, ServerUpstream):
-            samples = self._export_messages_from(mgr, sid, base_sample=base_sample,
-                                                 reward=reward, extra_metadata=extra_metadata)
-        else:
-            session = mgr.store.get(sid) if hasattr(mgr, 'store') else self.store.get(sid)
-            max_sample_tokens = int(getattr(session, "max_context_tokens", 0) or 0) if session is not None else 0
-            samples = mgr.peek_trajectory(
-                sid,
-                base_sample=base_sample,
-                reward=reward,
-                extra_metadata=extra_metadata,
-                max_sample_tokens=max_sample_tokens,
-            )
-            if decode_response:
-                for s in samples:
-                    rlen = int(s.response_length or 0)
-                    s.response = (
-                        self.tokenizer.decode(s.tokens[-rlen:], skip_special_tokens=False)
-                        if rlen and s.tokens and self.tokenizer is not None else ""
-                    )
-        self._fire_export_callback(sid, samples)
-        return samples
-
-    def _export_messages_from(
-        self, mgr, sid: str, *,
-        base_sample, reward: float = 0.0, extra_metadata: dict | None = None,
-    ) -> list:
-        """Message-level linearize from a given manager (may be a fresh one
-        replayed from disk). The ServerUpstream path of :meth:`export`."""
-        from anyharness.message_dump import peek_trajectory_messages
-
-        tools_schema = self._sid_tools.get(sid)
-        md = dict(extra_metadata or {})
-        if tools_schema is not None and "tools" not in md:
-            md["tools"] = tools_schema
-        return peek_trajectory_messages(
-            mgr, sid, base_sample=base_sample, reward=reward, extra_metadata=md
+        return self._persistence.export(
+            sid,
+            base_sample=base_sample,
+            reward=reward,
+            extra_metadata=extra_metadata,
+            decode_response=decode_response,
+            sid_tools=self._sid_tools.get(sid),
+            in_memory_manager=self.manager,
         )
-
-    def _fire_export_callback(self, sid: str, samples: list) -> None:
-        """Run the optional export callback (passive Sample sink). Mirrors the
-        debug_callback's try/except + logger.exception guard."""
-        callback = self.export_callback
-        if callback is None:
-            return
-        try:
-            callback(sid, samples)
-        except Exception:
-            self.logger.exception("export_callback failed (sid=%s)", sid)
 
     async def close(self, sid: str, *, wait_timeout: float = 5.0) -> None:
         """Stop + release a session: wait out in-flight turns, drop the per-sid
@@ -1253,10 +1205,9 @@ class BaseAdapter:
         # it's keyed by the api key, not the sid. release() also pops the turn
         # count (close() previously leaked it, tripping the cap on a reopened sid).
         self._registry.release(sid)
-        # Flush + close the stream-log handle for this sid. The file persists
-        # (it's the recovery record; trajectories.jsonl is the consumed data).
-        if self._tree_sink is not None:
-            self._tree_sink.close(sid)
+        # Flush + close the dump (TreeSink NDJSON) handle. The file persists
+        # (it's the source of truth for export). Delegates to persistence.
+        self._persistence.close_dump(sid)
 
     def _mint_session_state(self, sid: str | None) -> tuple[dict, "asyncio.Lock"]:
         """Per-sid mint state (sampling_session_id + seq_id) + its lock. Delegates

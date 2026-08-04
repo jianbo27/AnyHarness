@@ -26,9 +26,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-sglang = ["transformers"]
+# sglang mode renders the chat template + re-encodes images locally (the VL
+# path in midstream/multimodal.py imports PIL at runtime to JPEG-flatten),
+# so the sglang extra pulls both transformers (the tokenizer) and pillow.
+sglang = ["transformers", "pillow"]
+# standalone multimodal image re-encode (midstream/multimodal._to_jpeg) without
+# the full sglang tokenizer; install when capturing from a VL model.
+multimodal = ["pillow"]
 torch = ["torch"]
-test = ["pytest"]
+test = ["pytest", "pillow"]
 
 [project.scripts]
 anyharness = "anyharness.cli:main"

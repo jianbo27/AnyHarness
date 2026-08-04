@@ -110,6 +110,10 @@ class Config:
         self.fork_threshold_tokens = int(os.environ["FORK_THRESHOLD_TOKENS"]) if os.environ.get(
             "FORK_THRESHOLD_TOKENS"
         ) else None
+        # Streaming tree-storage: when set, the manager appends a per-session
+        # NDJSON event log under this dir so the routing tree survives a crash
+        # and can be replayed/resumed. None = in-memory only (default).
+        self.stream_dir = os.environ.get("ANYHARNES_STREAM_DIR") or None
 
         # per-mode settings, read once (values are constant within a run)
         self.messages = SimpleNamespace(
@@ -339,6 +343,7 @@ def build_adapter(cfg: Config, tokenizer: Any) -> Any:
         tool_parser=cfg.tool_parser,
         reasoning_parser=cfg.reasoning_parser,
         fork_threshold_tokens=cfg.fork_threshold_tokens,
+        stream_dir=cfg.stream_dir,
     )
 
 

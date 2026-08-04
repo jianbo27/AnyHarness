@@ -12,11 +12,15 @@ from __future__ import annotations
 import enum
 import logging
 from collections.abc import Iterator
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from .types import Sample
+
+if TYPE_CHECKING:
+    # Avoid a runtime cycle: stream_sink imports trajectory only for types.
+    from anyharness.stream_sink import TreeSink
 
 logger = logging.getLogger(__name__)
 
@@ -401,10 +405,26 @@ class _SampleBuilder:
 
 
 class TrajectoryManager:
-    def __init__(self, *, fork_threshold_tokens: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fork_threshold_tokens: int | None = None,
+        sink: "TreeSink | None" = None,
+    ) -> None:
         self._fork_threshold: int = 1024 if fork_threshold_tokens is None else fork_threshold_tokens
         self._trees: dict[str, MessageNode] = {}
         self._turn_count: dict[str, int] = {}
+        # Optional streaming-storage observer: when set, record_turn appends an
+        # NDJSON event batch per turn to <stream_dir>/<sid>.stream.jsonl so the
+        # tree can be rebuilt (replay) after a crash. None = in-memory only
+        # (the default; zero behavior change vs pre-streaming).
+        self._sink = sink
+
+    @property
+    def sink(self) -> "TreeSink | None":
+        """The attached streaming-storage sink (or None). Read-only view; the
+        sink is attached at construction by the adapter."""
+        return self._sink
 
     # -------------------- public ------------------------------------------
 
@@ -432,11 +452,25 @@ class TrajectoryManager:
         )
 
         root = self._trees.setdefault(sid, MessageNode())
+        if self._sink is not None and not self._turn_count.get(sid):
+            # First turn for this session: the sink's session event (implicit
+            # dummy root). Written once per sid (turn_count gates it; replayed
+            # sessions already have the event on disk and don't re-emit it).
+            self._sink.on_session(sid, self._fork_threshold)
 
         node, depth = self._find_mount_point(root, prompt_messages)
-        node, depth = self._try_merge_assistant_rewrite(sid, node, prompt_messages, depth)
-        node = self._mount_prompt_messages(node, prompt_messages[depth:])
-        self._attach_assistant_leaf(sid, node, turn=turn, response_message=response_message, metadata=metadata)
+        node, depth, rewritten = self._try_merge_assistant_rewrite(sid, node, prompt_messages, depth)
+        node, mounted = self._mount_prompt_messages(node, prompt_messages[depth:])
+        leaf = self._attach_assistant_leaf(sid, node, turn=turn, response_message=response_message, metadata=metadata)
+
+        if self._sink is not None:
+            self._sink.on_turn(
+                sid,
+                rewritten=rewritten,
+                mounted=mounted,
+                leaf=leaf,
+                metadata=metadata,
+            )
 
     def get_trajectory(
         self,
@@ -481,6 +515,124 @@ class TrajectoryManager:
         self._trees.pop(sid, None)
         self._turn_count.pop(sid, None)
 
+    # -------------------- streaming recovery -------------------------------
+
+    def replay(self, sid: str, stream_path: "str | Path") -> int:
+        """Rebuild this sid's tree from a :class:`TreeSink` event stream.
+
+        Walks ``<stream_dir>/<sid>.stream.jsonl`` line by line and re-applies
+        each event (session/mount/turn/merge_rewrite) to rebuild the
+        :class:`MessageNode` tree up to the last **complete** turn. A
+        half-written final line (a crash mid-write) fails ``json.loads`` and
+        stops the replay — the tree reflects every committed turn before it.
+
+        Idempotent guard: raises ``ValueError`` if the sid already exists
+        in-memory (call ``drop_session`` first to re-replay). Returns the
+        number of events applied.
+        """
+        import json
+        from pathlib import Path
+
+        if sid in self._trees:
+            raise ValueError(
+                f"replay(sid={sid}): session already in-memory; drop_session first"
+            )
+
+        p = Path(stream_path)
+        if not p.exists():
+            return 0
+
+        applied = 0
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    # A truncated/corrupt tail line = a crash mid-write; stop
+                    # at the last complete turn (every prior line was flushed).
+                    logger.warning(
+                        "replay(sid=%s): stopping at corrupt tail line: %.120s", sid, line
+                    )
+                    break
+                self._apply_replay_event(sid, ev)
+                applied += 1
+        return applied
+
+    def _apply_replay_event(self, sid: str, ev: dict[str, Any]) -> None:
+        etype = ev.get("type")
+        if etype == "session":
+            # The implicit dummy root. fork_threshold is informational — warn
+            # if it disagrees with the manager's (a config drift across runs).
+            ft = ev.get("fork_threshold")
+            if ft is not None and ft != self._fork_threshold:
+                logger.warning(
+                    "replay(sid=%s): stream fork_threshold=%s but manager=%s",
+                    sid, ft, self._fork_threshold,
+                )
+            self._trees.setdefault(sid, MessageNode())
+            self._turn_count.setdefault(sid, 0)
+            return
+        root = self._trees.setdefault(sid, MessageNode())
+        self._turn_count.setdefault(sid, 0)
+        if etype == "mount":
+            parent = self._walk_path(root, ev["path"][:-1])
+            parent.add_child(MessageNode(role=ev.get("role"), message=self._rehydrate_message(ev.get("message"))))
+        elif etype == "turn":
+            parent = self._walk_path(root, ev["path"][:-1])
+            asst = MessageNode(
+                role=ev.get("role", "assistant"),
+                message=self._rehydrate_message(ev.get("message")),
+                metadata=dict(ev.get("metadata") or {}),
+            )
+            td = ev.get("turn")
+            asst.turn = TurnRecord.model_validate(td) if td is not None else None
+            asst.turn_index = ev.get("turn_index")
+            parent.add_child(asst)
+            if asst.turn_index is not None and asst.turn_index > self._turn_count.get(sid, 0):
+                self._turn_count[sid] = asst.turn_index
+        elif etype == "merge_rewrite":
+            node = self._walk_path(root, ev["path"])
+            node.metadata["merged_rewrite"] = {
+                "abandoned_turn_index": ev.get("abandoned_turn_index"),
+                "abandoned_response_tokens": ev.get("abandoned_response_tokens"),
+            }
+            node.turn = None
+            node.turn_index = None
+            node.message = self._rehydrate_message(ev.get("new_message"))
+        else:
+            logger.warning("replay(sid=%s): unknown event type %r; skipping", sid, etype)
+
+    @staticmethod
+    def _walk_path(root: MessageNode, path: list[int]) -> MessageNode:
+        """Descend ``path`` (sibling indices from root); return the node at it."""
+        node = root
+        for idx in path:
+            node = node.children[idx]
+        return node
+
+    @staticmethod
+    def _rehydrate_message(message: Any) -> Any:
+        """Restore a replayed message to its production type shape.
+
+        ``TreeSink`` serialized messages via :func:`to_wire` (plain dicts, no
+        WireModels). Tree-matching (``child.message == msg``) works on plain
+        dicts because WireModel ``__eq__`` compares to dicts, but the production
+        ``_translate_messages`` path wraps tool-role messages in
+        :class:`ToolMessage` (content-excluded ``==``). Restore that one wrap so
+        a resumed ``record_turn`` sees the identical tree shape; everything else
+        (tool_calls etc.) stays a plain dict, which ``_stringify_tool_call_args``
+        already handles via its ``(dict, WireModel)`` guard.
+        """
+        if not isinstance(message, dict):
+            return message
+        if message.get("role") == "tool":
+            from anyharness.adapters.downstream.common import ToolMessage
+            return ToolMessage(**message)
+        return message
+
     # -------------------- internals ----------------------------------------
 
     def _find_mount_point(self, root: MessageNode, messages: list[dict[str, Any]]) -> tuple[MessageNode, int]:
@@ -507,7 +659,7 @@ class TrajectoryManager:
         node: MessageNode,
         prompt_messages: list[dict[str, Any]],
         depth: int,
-    ) -> tuple[MessageNode, int]:
+    ) -> tuple[MessageNode, int, MessageNode | None]:
         """Merge a short assistant-rewrite onto its node instead of forking.
 
         A harness may replay a prior assistant message slightly re-rendered (e.g.
@@ -524,11 +676,15 @@ class TrajectoryManager:
         child that is a leaf, generated (``turn`` set), and short (response <
         ``fork_threshold``), and fork otherwise, since absorbing destroys a
         generated TurnRecord irreversibly.
+
+        Returns ``(mount_node, depth, rewritten)`` where ``rewritten`` is the
+        demoted node when a merge happened (for the streaming sink to log) or
+        ``None`` when the path was left untouched.
         """
         if self._fork_threshold <= 0:
-            return node, depth  # feature off
+            return node, depth, None  # feature off
         if depth >= len(prompt_messages) or prompt_messages[depth].get("role") != "assistant":
-            return node, depth  # genuine non-assistant history fork -> leave it
+            return node, depth, None  # genuine non-assistant history fork -> leave it
 
         asst_children = [c for c in node.children if c.role == "assistant"]
         if len(asst_children) != 1:
@@ -540,7 +696,7 @@ class TrajectoryManager:
                     self._turn_count.get(sid, 0) + 1,
                     len(asst_children),
                 )
-            return node, depth
+            return node, depth, None
 
         rewritten_node = asst_children[0]
         if (
@@ -548,7 +704,7 @@ class TrajectoryManager:
             or rewritten_node.turn is None
             or len(rewritten_node.turn.output_ids) >= self._fork_threshold
         ):
-            return node, depth
+            return node, depth, None
 
         rewritten_node.metadata["merged_rewrite"] = {
             "abandoned_turn_index": rewritten_node.turn_index,
@@ -557,16 +713,24 @@ class TrajectoryManager:
         rewritten_node.turn = None
         rewritten_node.turn_index = None
         rewritten_node.message = prompt_messages[depth]
-        return rewritten_node, depth + 1
+        return rewritten_node, depth + 1, rewritten_node
 
     def _mount_prompt_messages(
         self,
         node: MessageNode,
         remaining_messages: list[dict[str, Any]],
-    ) -> MessageNode:
+    ) -> tuple[MessageNode, list[MessageNode]]:
+        """Mount the unmatched prompt tail as routing-only nodes.
+
+        Returns ``(tail_node, created)`` — the deepest node after mounting (the
+        chain's new tip) and the list of nodes created this call, in mount
+        order. ``created`` is what the streaming sink logs as ``mount`` events.
+        """
+        created: list[MessageNode] = []
         for m in remaining_messages:
             node = node.add_child(MessageNode(role=m.get("role"), message=m))
-        return node
+            created.append(node)
+        return node, created
 
     def _attach_assistant_leaf(
         self,
@@ -576,7 +740,7 @@ class TrajectoryManager:
         turn: TurnRecord,
         response_message: dict[str, Any] | None,
         metadata: dict[str, Any] | None,
-    ) -> None:
+    ) -> MessageNode:
         asst = MessageNode(
             role="assistant",
             message=response_message,
@@ -586,6 +750,7 @@ class TrajectoryManager:
         asst.turn_index = self._turn_count.get(sid, 0) + 1
         node.add_child(asst)
         self._turn_count[sid] = asst.turn_index
+        return asst
 
     def _split_chain_into_builders(self, chain: list[MessageNode]) -> list[_SampleBuilder]:
         """Pack the chain's generated turns into per-Sample token builders.

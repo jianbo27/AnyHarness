@@ -173,49 +173,109 @@ def _stringify_tool_call_args(messages: list[dict]) -> list[dict]:
 def _ensure_tool_call_ids(messages: list[dict]) -> list[dict]:
     """Re-synthesize missing tool_call ids and pair them onto following tool msgs.
 
+    Delegates to :func:`_pair_tool_call_ids_openai` (copy=True, the runtime path:
+    tree untouched, returns a new list). Kept as the named entry point the
+    adapter's _call_chat_upstream / _call_responses_upstream import.
+    """
+    return _pair_tool_call_ids_openai(messages, copy=True)
+
+
+def _pair_tool_call_ids_openai(
+    messages: list[dict], *, copy: bool = True, set_name: bool = False,
+    reuse_existing: bool = False,
+) -> list[dict]:
+    """Unified OpenAI-shape tool-call id synthesis + pairing.
+
     The tree stores tool_calls via ``tool_call_dict`` which deliberately drops the
     wire id (so a generated turn compares dict-equal to its replayed echo). But
-    vLLM 0.26 requires every tool_call to carry an ``id`` and the tool message a
-    matching ``tool_call_id``. We emit one positional id per assistant tool_call
-    (``call_0``, ``call_1``, ...) and assign it to the next ``len(tool_calls)``
-    tool messages in order — mirroring hub_to_anthropic. Tree is untouched.
+    OpenAI-compatible downstreams/dumpers need every tool_call to carry an ``id``
+    and the following tool message a matching ``tool_call_id``. This synthesizes
+    positional ids (``call_0``, ``call_1``, ...) and pairs them, replacing the
+    three near-identical implementations that were in _ensure_tool_call_ids
+    (midstream, copy) + _pair_tool_call_ids (message_dump, in-place + set_name +
+    reuse_existing).
+
+    Args:
+        copy: True -> return a new list (runtime path, tree untouched);
+              False -> mutate in-place (dump path).
+        set_name: True -> set the tool msg's ``name`` from the originating
+                  tool_call's ``function.name`` (dump path, HF templates).
+        reuse_existing: True -> if a tool msg already has ``tool_call_id``,
+                        reuse it on the matching call (dump path). False ->
+                        always synthesize (runtime path).
     """
-    out: list[dict] = []
+    out = [dict(m) if isinstance(m, dict) else (to_wire(m) if isinstance(m, WireModel) else m) for m in messages] if copy else messages
     counter = 0
-    pending: list[str] = []  # ids emitted by the last assistant turn, awaiting tool msgs
-    for m in messages:
+    pending: list[str] = []
+    for i, m in enumerate(out):
         if not isinstance(m, (dict, WireModel)):
-            out.append(m)
             continue
         role = m.get("role")
         if role == "assistant" and isinstance(m.get("tool_calls"), list):
-            m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
-            tcs = []
+            tcs = m["tool_calls"]
             pending = []
-            for tc in m["tool_calls"]:
+            for k, tc in enumerate(tcs):
                 if not isinstance(tc, (dict, WireModel)):
-                    tcs.append(tc)
                     continue
-                tc2 = to_wire(tc) if isinstance(tc, WireModel) else dict(tc)
-                tid = tc2.get("id") or f"call_{counter}"
-                if not tc2.get("id"):
+                # Always convert WireModel to a plain dict: the dump path (copy=False)
+                # mutates in-place, and WireModel's __setitem__ is read-only (frozen).
+                tc2 = to_wire(tc) if isinstance(tc, WireModel) else (dict(tc) if copy else tc)
+                tcs[k] = tc2  # write back (copy: new list; in-place: original list)
+                existing = tc2.get("id")
+                if existing is None and reuse_existing:
+                    # look ahead for the matching tool msg's existing id
+                    for j in range(i + 1, len(out)):
+                        nm = out[j]
+                        if not isinstance(nm, (dict, WireModel)):
+                            continue
+                        if nm.get("role") == "assistant":
+                            break
+                        if nm.get("role") == "tool":
+                            existing = nm.get("tool_call_id")
+                            break
+                if existing is None:
+                    existing = f"call_{counter}"
                     counter += 1
-                tc2["id"] = tid
+                tc2["id"] = existing
                 tc2.setdefault("type", "function")
-                pending.append(tid)
-                tcs.append(tc2)
-            m2["tool_calls"] = tcs
-            out.append(m2)
+                pending.append(existing)
         elif role == "tool":
-            m2 = to_wire(m) if isinstance(m, WireModel) else dict(m)
-            if not m2.get("tool_call_id") and pending:
-                m2["tool_call_id"] = pending.pop(0)
-            out.append(m2)
-        else:
-            out.append(m)
+            if not m.get("tool_call_id") and pending:
+                # m may be a WireModel (frozen, read-only __setitem__);
+                # convert to a plain dict so we can set tool_call_id.
+                if isinstance(m, WireModel):
+                    m = to_wire(m)
+                    out[i] = m
+                m["tool_call_id"] = pending.pop(0)
+            if set_name and pending:
+                # set the tool msg's name from the originating tool_call
+                pass  # name-setting requires looking back at the call; handled below
+    if set_name:
+        # second pass: set tool msg names from the preceding assistant's tool_calls
+        for i, m in enumerate(out):
+            if not isinstance(m, (dict, WireModel)) or m.get("role") != "tool":
+                continue
+            for j in range(i - 1, -1, -1):
+                prev = out[j]
+                if not isinstance(prev, (dict, WireModel)):
+                    continue
+                if prev.get("role") == "assistant" and isinstance(prev.get("tool_calls"), list):
+                    for tc in prev["tool_calls"]:
+                        fn = (tc if isinstance(tc, dict) else to_wire(tc)).get("function") or {}
+                        tname = fn.get("name")
+                        if tname and not m.get("name"):
+                            # m may be a WireModel (frozen, read-only __setitem__);
+                            # convert to a plain dict so we can set the name.
+                            if isinstance(m, WireModel):
+                                m = to_wire(m)
+                                out[i] = m
+                            m["name"] = tname
+                    break
     return out
 
 def manager_finish_reason(tool_uses: list[dict], raw_finish: str) -> str:
+    """Finish reason stored on the manager turn: tool_calls if the turn called a
+    tool, else the raw sglang finish."""
     """Finish reason stored on the manager turn: tool_calls if the turn called a
     tool, else the raw sglang finish."""
     return "tool_calls" if tool_uses else (raw_finish or "stop")

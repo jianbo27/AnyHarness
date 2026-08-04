@@ -56,7 +56,10 @@ class MetaAdapter(BaseAdapter):
         app.router.add_post("/v1/responses", self._run_responses_turn)
 
     def _session_id(self, request: web.Request, body: dict) -> str:
-        return _request_session_id(request)
+        # Delegate to the cohesive SessionIdResolver (env > body.metadata >
+        # Bearer > x-api-key > anon-uuid). body now actually routes (sid_from_body
+        # was dead before the registry; wired in here).
+        return self._resolver.resolve(request, body)
 
     def _preprocess_body(self, body: dict) -> None:
         _fold_mid_list_system_into_user(body)

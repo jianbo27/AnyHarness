@@ -11,8 +11,6 @@ Kept behaviour-identical to the originals in ``anthropic.py`` (verbatim move).
 from __future__ import annotations
 
 import json
-import os
-import uuid
 from typing import Any, Literal
 
 from aiohttp import web
@@ -567,25 +565,15 @@ async def _sse_stream(request: web.Request, chunks: list[dict]) -> web.StreamRes
 def _request_session_id(request: web.Request) -> str:
     """Resolve the session id for an inbound /v1/messages request.
 
-    The sid routes the request to its trajectory tree; it is NOT the upstream
-    API key (forwarding the sid upstream would 401). When the harness exports
-    SLIME_SESSION_ID, every request in the run carries it as a header so the
-    adapter can route without overloading the auth credential. Otherwise we
-    fall back to the Bearer / X-Api-Key (legacy, sid == token).
+    Deprecated thin shim over :class:`~anyharness.session.SessionIdResolver`
+    (the adapter now delegates to ``self._resolver.resolve(request, body)``,
+    which also routes on the body's ``metadata.session_id``/``user``). Kept so
+    the direct importers (tests + a couple of call sites) keep working; this
+    form takes no body, so the body-based sid source is unavailable here —
+    prefer ``adapter._session_id(request, body)`` / ``resolver.resolve``.
 
-    When NO sid source is present (no env, no Bearer, no X-Api-Key), mint a
-    fresh uuid4 per request instead of the old literal ``"default"``: a shared
-    ``"default"`` would route unidentified concurrent requests to the SAME tree
-    and cross-contaminate sessions. A per-request uuid gives each such request
-    its own tree — the safest default (an unidentified request has no session
-    to belong to, so isolating it beats merging it). Callers that want a shared
-    session must pass an explicit sid (env/ Bearer/ x-api-key).
+    Priority: SLIME_SESSION_ID env → Bearer → X-Api-Key → anon-<uuid4> (no
+    collision on no-source). See SessionIdResolver for the full chain.
     """
-    sid = os.environ.get("SLIME_SESSION_ID")
-    if sid:
-        return sid
-    from anyharness.adapters.downstream import sid_from_bearer
-    resolved = sid_from_bearer(request) or (request.headers.get("X-Api-Key") or "").strip()
-    if resolved:
-        return resolved
-    return f"anon-{uuid.uuid4().hex}"
+    from anyharness.session import _default_resolver
+    return _default_resolver.resolve(request)

@@ -38,49 +38,15 @@ from typing import Any
 
 from .types import Sample
 from .adapters.wire_model import WireModel, to_wire
+from .adapters.downstream import flatten_content, tool_call_dict
 
 
 # ===========================================================================
-# Anthropic wire -> OpenAI/HF messages  (pure functions, no adapter import)
+# Anthropic wire -> OpenAI/HF messages  (pure functions)
 # ===========================================================================
-
-
-def _flatten_content(c: Any) -> str:
-    """Flatten a wire content value (Anthropic or OpenAI blocks) to a string.
-
-    Mirrors :func:`anyharness.adapters.downstream.flatten_content` for the
-    assistant-text extraction path. Multiple blocks are joined with ``"\\n\\n"``
-    (GAP B: matches the production GLM-5.2 converter's
-    :func:`export_covered_claude_events_to_glm52_sft.content_part_to_text`, which
-    is what the model saw at rollout for a multi-block system prompt such as
-    Claude Code's ``[{type:text,...,cache_control:{...}}]``).
-    """
-    if c is None:
-        return ""
-    if isinstance(c, str):
-        return c
-    if not isinstance(c, list):
-        return str(c)
-    parts: list[str] = []
-    for b in c:
-        if isinstance(b, str):
-            parts.append(b)
-            continue
-        if not isinstance(b, dict):
-            parts.append(str(b))
-            continue
-        t = b.get("type")
-        if t in {"text", "input_text", "output_text"}:
-            parts.append(b.get("text", ""))
-        elif t == "tool_result":
-            parts.append(_flatten_content(b.get("content")))
-        elif t in {"image", "image_url", "input_image"}:
-            parts.append("[image omitted]")
-        elif "content" in b:
-            parts.append(_flatten_content(b.get("content")))
-        elif "text" in b:
-            parts.append(str(b.get("text") or ""))
-    return "\n\n".join(p for p in parts if p)
+# flatten_content / tool_call_dict are imported from downstream (no cycle —
+# verified). These were previously copy-pasted here ("to avoid a circular
+# import") but had already drifted; the import is the single source of truth.
 
 
 def _looks_anthropic(msgs: list[dict]) -> bool:
@@ -116,9 +82,14 @@ def anthropic_wire_to_sft(
     """Convert Anthropic content-block messages (+ optional tools) to OpenAI/HF
     SFT messages (+ tools schema).
 
-    Rules (faithful copy of
-    :func:`anyharness.adapters._translate_messages` +
-    :func:`_tools_to_chat_tools`):
+    Derived from :func:`anyharness.adapters._translate_messages` (the adapter's
+    Anthropic→hub translator) + :func:`_tools_to_chat_tools`, but NOT a pure
+    import — it carries the dump path's GAP-A two-pass tool-name pairing
+    (collect tool_use id→name first, then attach name to tool messages), which
+    the adapter path doesn't need (the adapter gets names from the tool_calls
+    on the stored manager_message). The body is kept here to avoid a cycle and
+    to carry that extra pass; when the adapter translator is refactored to
+    accept a hook, this can delegate.
 
     * ``system`` (top-level or role) -> ``{"role":"system","content":str}``.
     * assistant ``text`` block -> message ``content`` string.
@@ -168,20 +139,20 @@ def anthropic_wire_to_sft(
             continue
         role, content = m.get("role"), m.get("content")
         if role == "system":
-            sft_messages.append({"role": "system", "content": _flatten_content(content)})
+            sft_messages.append({"role": "system", "content": flatten_content(content)})
             continue
         if role == "user":
             blocks = (
                 content
                 if isinstance(content, list)
-                else [{"type": "text", "text": _flatten_content(content)}]
+                else [{"type": "text", "text": flatten_content(content)}]
             )
             for b in blocks:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     tool_call_id = b.get("tool_use_id") or b.get("tool_call_id") or ""
                     tool_msg: dict[str, Any] = {
                         "role": "tool",
-                        "content": _flatten_content(b.get("content")),
+                        "content": flatten_content(b.get("content")),
                         "tool_call_id": tool_call_id,
                     }
                     name = tool_name_by_id.get(tool_call_id)
@@ -191,14 +162,14 @@ def anthropic_wire_to_sft(
                 elif isinstance(b, dict) and b.get("type") == "text":
                     sft_messages.append({"role": "user", "content": b.get("text", "")})
                 else:
-                    sft_messages.append({"role": "user", "content": _flatten_content(b)})
+                    sft_messages.append({"role": "user", "content": flatten_content(b)})
             continue
         if role == "assistant":
             texts, thinkings, tcs = [], [], []
             blocks = (
                 content
                 if isinstance(content, list)
-                else [{"type": "text", "text": _flatten_content(content)}]
+                else [{"type": "text", "text": flatten_content(content)}]
             )
             for b in blocks:
                 if not isinstance(b, dict):
@@ -227,7 +198,7 @@ def anthropic_wire_to_sft(
             continue
         if role == "tool":
             # already OpenAI-shape tool message; preserve tool_call_id if present
-            tm = {"role": "tool", "content": _flatten_content(content)}
+            tm = {"role": "tool", "content": flatten_content(content)}
             if m.get("tool_call_id") is not None:
                 tm["tool_call_id"] = m["tool_call_id"]
             sft_messages.append(tm)
@@ -237,15 +208,20 @@ def anthropic_wire_to_sft(
 
 
 def _tools_to_chat_tools(anth_tools: list[dict] | None) -> list[dict] | None:
-    """Anthropic tools -> OpenAI/HF function tool schema.
+    """Anthropic tools -> OpenAI/HF function tool schema (dump-path variant).
 
     ``input_schema`` is renamed to ``parameters`` and wrapped in
     ``{type:function, function:{name,description,parameters}}``. A missing
     schema defaults to ``{"type":"object","additionalProperties":True}``
     (GAP C: matches :func:`export_covered_claude_events_to_glm52_sft.anthropic_tool_to_glm52_def`,
-    i.e. what the model saw at rollout). Faithful copy of
-    :func:`anyharness.adapters._tools_to_chat_tools` modulo the
-    default-schema alignment.
+    i.e. what the model saw at rollout).
+
+    Deliberately NOT imported from :func:`anyharness.adapters._tools_to_chat_tools`
+    (which defaults to ``{"type":"object","properties":{}}``): the dump path
+    aligns to the production GLM-5.2 converter's schema, the adapter path
+    aligns to the OpenAI wire standard. These are two different consumers with
+    different default-schema contracts; importing one would silently change
+    the other's output. When a schema-config knob is added, this can delegate.
     """
     if not anth_tools:
         return None
@@ -287,7 +263,7 @@ def _last_assistant_text(messages: list[dict]) -> str:
         if not isinstance(m, dict) or m.get("role") != "assistant":
             continue
         content = m.get("content")
-        text = content if isinstance(content, str) else _flatten_content(content)
+        text = content if isinstance(content, str) else flatten_content(content)
         if text:
             return text
         # No text content: synthesize a readable target from the tool calls so

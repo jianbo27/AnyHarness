@@ -79,6 +79,35 @@ _BETA_DENYLIST: set[str] = {
     "prompt-caching-scope-2026-01-05",
     "advanced-tool-use-2025-11-20",
 }
+
+# Anthropic stop_reason -> internal finish_reason. Used by messages/chat/responses
+# upstream paths (was inlined as a local dict in three _call_*_upstream methods).
+_ANTHROPIC_STOP_REASON_MAP: dict[str, str] = {
+    "max_tokens": "length",
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "tool_use": "tool_calls",
+}
+
+
+def _map_stop_reason(wire: str | None) -> str:
+    """Map an Anthropic stop_reason to the internal finish_reason shape.
+    Unknown values pass through; None defaults to 'stop'."""
+    return _ANTHROPIC_STOP_REASON_MAP.get(wire or "", wire or "stop")
+
+
+# Auth-forwarding helpers: the _auth = inbound_auth or self._inbound_auth fallback
+# + the Bearer-strip were hand-rolled in chat/responses/completions independently.
+def _resolve_auth(inbound_auth: dict | None, fallback: dict) -> dict:
+    """Per-turn inbound_auth wins; fall back to the adapter-level attr (vestigial)."""
+    return inbound_auth if inbound_auth is not None else fallback
+
+
+def _strip_bearer(token: str) -> str:
+    """Strip a 'Bearer ' prefix if present (some upstreams want the bare key)."""
+    return token[7:] if token.lower().startswith("bearer ") else token
+
+
 class Reply(BaseModel):
     """Output of an adapter's _build_reply, consumed by _run_turn.
 
@@ -613,7 +642,7 @@ class BaseAdapter:
         # in _run_turn (NOT stashed on self._inbound_auth, which stays {} for
         # concurrency safety); fall back to the instance attr only when the
         # caller didn't pass one (mirrors the chat/responses paths at 670/772).
-        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
+        _auth = _resolve_auth(inbound_auth, self._inbound_auth)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
                 async with sess.post(
@@ -645,13 +674,8 @@ class BaseAdapter:
             )
             raise
 
-        # Map Anthropic stop_reason -> sglang finish_reason shape.
-        finish = {
-            "max_tokens": "length",
-            "end_turn": "stop",
-            "stop_sequence": "stop",
-            "tool_use": "tool_calls",
-        }.get(finish_reason, finish_reason or "stop")
+        # Map Anthropic stop_reason -> internal finish_reason shape.
+        finish = _map_stop_reason(finish_reason)
 
         tok = self.tokenizer
         output_ids: list[int] = []
@@ -712,11 +736,8 @@ class BaseAdapter:
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
         model = cfg.model or "gpt-4o"
-        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
-        api_key = cfg.api_key or _auth.get("authorization") or ""
-        # strip "Bearer " prefix if we forwarded the raw Authorization header
-        if api_key.lower().startswith("bearer "):
-            api_key = api_key[7:]
+        _auth = _resolve_auth(inbound_auth, self._inbound_auth)
+        api_key = _strip_bearer(cfg.api_key or _auth.get("authorization") or "")
         if not base_url:
             raise RuntimeError("UPSTREAM_MODE=chat requires ANYHARNES_UPSTREAM_URL")
 
@@ -771,13 +792,8 @@ class BaseAdapter:
 
         # Chat is message-level only: no token ids, no logprobs. Token-level data
         # comes from sglang-slash-generate / vllm-slash-completions / mint.
-        # map Anthropic stop_reason -> sglang finish_reason shape (tool_use->tool_calls etc.)
-        finish = {
-            "max_tokens": "length",
-            "end_turn": "stop",
-            "stop_sequence": "stop",
-            "tool_use": "tool_calls",
-        }.get(stop_reason, stop_reason or "stop")
+        # map Anthropic stop_reason -> internal finish_reason shape
+        finish = _map_stop_reason(stop_reason)
         return TurnRecord(
             prompt_ids=[], output_ids=[], finish_reason=finish, output_log_probs=[]
         ), blocks, usage
@@ -810,10 +826,8 @@ class BaseAdapter:
         cfg = self.config.responses
         base_url = cfg.base_url or ""
         model = cfg.model or "gpt-4o"
-        _auth = inbound_auth if inbound_auth is not None else self._inbound_auth
-        api_key = cfg.api_key or _auth.get("authorization") or ""
-        if api_key.lower().startswith("bearer "):
-            api_key = api_key[7:]
+        _auth = _resolve_auth(inbound_auth, self._inbound_auth)
+        api_key = _strip_bearer(cfg.api_key or _auth.get("authorization") or "")
         if not base_url:
             raise RuntimeError("UPSTREAM_MODE=responses requires ANYHARNES_UPSTREAM_URL")
         base_url = base_url.rstrip("/")
@@ -903,12 +917,7 @@ class BaseAdapter:
         output_log_probs = []  # Responses API exposes no token ids; no logprobs.
         output_ids = []
 
-        finish = {
-            "max_tokens": "length",
-            "end_turn": "stop",
-            "stop_sequence": "stop",
-            "tool_use": "tool_calls",
-        }.get(stop_reason, stop_reason or "stop")
+        finish = _map_stop_reason(stop_reason)
         return TurnRecord(
             prompt_ids=[], output_ids=output_ids, finish_reason=finish, output_log_probs=output_log_probs
         ), blocks, usage

@@ -164,10 +164,9 @@ async def call_completions(
         raise RuntimeError("UPSTREAM_MODE=vllm-slash-completions requires ANYHARNES_UPSTREAM_URL")
     if not base_url.endswith("/v1"):
         base_url = base_url + "/v1"
-    _auth = inbound_auth if inbound_auth is not None else adapter._inbound_auth
-    api_key = cfg.api_key or _auth.get("authorization") or ""
-    if api_key.lower().startswith("bearer "):
-        api_key = api_key[7:]
+    from anyharness.adapters.midstream import _resolve_auth, _strip_bearer
+    _auth = _resolve_auth(inbound_auth, adapter._inbound_auth)
+    api_key = _strip_bearer(cfg.api_key or _auth.get("authorization") or "")
     model = cfg.model or "qwen3-9b"
 
     sp, over_budget = SamplingParams.for_turn(prompt_ids, body, session, adapter)

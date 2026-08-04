@@ -40,7 +40,8 @@ from anyharness.adapters.upstream.samplingupstream.mint import (
 from anyharness.adapters.upstream.samplingupstream.tinker import (
     TinkerUpstream,
     call_tinker_sample,
-    _tinker_get_session,
+    _tinker_get_jwt,
+    _tinker_get_sampling_session,
     _tinker_retrieve_future,
 )
 
@@ -63,6 +64,7 @@ __all__ = [
     "_mint_retrieve_future",
     "TinkerUpstream",
     "call_tinker_sample",
-    "_tinker_get_session",
+    "_tinker_get_jwt",
+    "_tinker_get_sampling_session",
     "_tinker_retrieve_future",
 ]

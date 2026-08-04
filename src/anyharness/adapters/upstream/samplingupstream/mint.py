@@ -61,18 +61,23 @@ async def _mint_get_session(
     sess: aiohttp.ClientSession,
     base: str,
     api_key: str,
-    state: dict,
+    cfg_state: dict,
+    sid_state: dict,
 ) -> str:
-    """Return the cached sampling_session_id, building it on first call.
+    """Return the per-sid cached sampling_session_id, building it on first call.
 
     Mint's gateway (tinker 0.22.x protocol, pjwt_auth_enabled=false) needs a
     service session + a sampling session before asample — without them asample
     fails with "invalid resource transition from failed/closed to accept_task"
     (the LoRA resource is never loaded). No auth/token exchange (unlike tinker):
-    the tml-key authenticates every endpoint directly. sampling_session_id is
-    cached per-adapter for reuse across turns.
+    the tml-key authenticates every endpoint directly.
+
+    sampling_session_id is cached PER SID (``sid_state``): the upstream sampling
+    session holds state across turns, so concurrent sessions MUST NOT share one
+    (they'd cross-contaminate sequences / collide seq_ids). ``cfg_state`` carries
+    the adapter-level config (model_id/base_model — read-only, safe to share).
     """
-    ssid = state.get("sampling_session_id")
+    ssid = sid_state.get("sampling_session_id")
     if ssid:
         return ssid
     hdr = {"accept": "application/json", "content-type": "application/json"}
@@ -91,15 +96,15 @@ async def _mint_get_session(
         "session_id": session_id, "sampling_session_seq_id": 0,
         "type": "create_sampling_session",
     }
-    if state.get("model_id"):
-        css_body["model_id"] = state["model_id"]
+    if cfg_state.get("model_id"):
+        css_body["model_id"] = cfg_state["model_id"]
     else:
-        css_body["base_model"] = state.get("base_model") or ""
+        css_body["base_model"] = cfg_state.get("base_model") or ""
     async with sess.post(f"{base}/api/v1/create_sampling_session", json=css_body, headers=hdr) as r:
         if r.status >= 400:
             raise RuntimeError(f"mint create_sampling_session {r.status}: {(await r.text())[:300]}")
         ssid = (await r.json(content_type=None))["sampling_session_id"]
-    state["sampling_session_id"] = ssid
+    sid_state["sampling_session_id"] = ssid
     return ssid
 
 
@@ -147,10 +152,16 @@ async def call_mint_sample(
         )
         return TurnRecord(prompt_ids=list(prompt_ids), output_ids=[], finish_reason="length"), None
 
-    # Per-adapter cached protocol state (sampling_session_id + seq counter).
-    st = adapter._mint_state
-    seq_id = st.get("seq_id", 0)
-    st["seq_id"] = seq_id + 1
+    # Per-sid protocol state (sampling_session_id + seq counter). The upstream
+    # sampling session holds state across turns, so concurrent sessions MUST have
+    # their own (sharing would cross-contaminate sequences / collide seq_ids).
+    # cfg (model_id/base_model) stays adapter-level (read-only, shared).
+    # _mint_sessions + _mint_lock are created lazily by the adapter's
+    # _mint_session_state(sid) helper (test-monkeypatchable, no import cycle).
+    sid_state, lock = adapter._mint_session_state(session_id)
+    async with lock:
+        seq_id = sid_state.get("seq_id", 0)
+        sid_state["seq_id"] = seq_id + 1
 
     headers = {"accept": "application/json", "content-type": "application/json"}
     if api_key:
@@ -159,8 +170,9 @@ async def call_mint_sample(
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
 
     async with aiohttp.ClientSession(timeout=timeout) as sess:
-        # create_session + create_sampling_session run only on first turn; cached after.
-        ssid = await _mint_get_session(sess, base, api_key, st)
+        # create_session + create_sampling_session run only on first turn; cached
+        # per sid afterwards (the upstream sampling session is per-sid).
+        ssid = await _mint_get_session(sess, base, api_key, adapter._mint_state, sid_state)
         asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
         payload: dict[str, Any] = {
             "num_samples": 1,

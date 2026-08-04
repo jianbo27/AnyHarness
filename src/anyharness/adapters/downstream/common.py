@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any, Literal
 
 from aiohttp import web
@@ -571,9 +572,20 @@ def _request_session_id(request: web.Request) -> str:
     SLIME_SESSION_ID, every request in the run carries it as a header so the
     adapter can route without overloading the auth credential. Otherwise we
     fall back to the Bearer / X-Api-Key (legacy, sid == token).
+
+    When NO sid source is present (no env, no Bearer, no X-Api-Key), mint a
+    fresh uuid4 per request instead of the old literal ``"default"``: a shared
+    ``"default"`` would route unidentified concurrent requests to the SAME tree
+    and cross-contaminate sessions. A per-request uuid gives each such request
+    its own tree — the safest default (an unidentified request has no session
+    to belong to, so isolating it beats merging it). Callers that want a shared
+    session must pass an explicit sid (env/ Bearer/ x-api-key).
     """
     sid = os.environ.get("SLIME_SESSION_ID")
     if sid:
         return sid
     from anyharness.adapters.downstream import sid_from_bearer
-    return sid_from_bearer(request) or (request.headers.get("X-Api-Key") or "").strip() or "default"
+    resolved = sid_from_bearer(request) or (request.headers.get("X-Api-Key") or "").strip()
+    if resolved:
+        return resolved
+    return f"anon-{uuid.uuid4().hex}"

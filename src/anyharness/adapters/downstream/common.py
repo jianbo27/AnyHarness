@@ -552,14 +552,13 @@ def _build_reply_parts_from_blocks(
 
 async def _sse_stream(request: web.Request, chunks: list[dict]) -> web.StreamResponse:
     """Emit OpenAI-style SSE chunks (data: {json}\\n\\n) + [DONE]."""
-    resp = web.StreamResponse(status=200, headers={
-        "Content-Type": "text/event-stream", "Cache-Control": "no-cache",
-    })
-    await resp.prepare(request)
+    from anyharness.adapters.downstream.sse_renderer import SSEStream
+    sse = SSEStream(request)
+    await sse.prepare()
     for chunk in chunks:
-        await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
-    await resp.write(b"data: [DONE]\n\n")
-    return resp
+        await sse.send_data(chunk)
+    await sse.send_done()
+    return sse.response
 
 
 def _request_session_id(request: web.Request) -> str:

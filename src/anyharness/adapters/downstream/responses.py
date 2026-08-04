@@ -325,36 +325,21 @@ async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamR
              (fn call)  response.function_call_arguments.delta / .done
            response.output_item.done
       -> response.completed
-    Every event carries a monotonic ``sequence_number``.
+    Every event carries a monotonic ``sequence_number`` (managed by SSEStream).
     """
-    out = web.StreamResponse(
-        status=200,
-        headers={
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-    await out.prepare(request)
-
-    seq = 0
-
-    async def send(event_type: str, payload: dict) -> None:
-        nonlocal seq
-        body = {"type": event_type, "sequence_number": seq, **payload}
-        seq += 1
-        await out.write(f"event: {event_type}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n".encode())
+    from anyharness.adapters.downstream.sse_renderer import SSEStream
+    sse = SSEStream(request)
+    await sse.prepare()
 
     items = resp.get("output") or []
     # response.created/in_progress advertise the response with output still empty.
     shell = {k: v for k, v in resp.items() if k != "output"}
-    await send("response.created", {"response": {**shell, "status": "in_progress", "output": []}})
-    await send("response.in_progress", {"response": {**shell, "status": "in_progress", "output": []}})
+    await sse.send_event("response.created", {"response": {**shell, "status": "in_progress", "output": []}})
+    await sse.send_event("response.in_progress", {"response": {**shell, "status": "in_progress", "output": []}})
 
     for idx, item in enumerate(items):
         itype = item.get("type")
-        await send("response.output_item.added", {"output_index": idx, "item": item})
+        await sse.send_event("response.output_item.added", {"output_index": idx, "item": item})
         item_id = item.get("id", "")
 
         if itype == "message":
@@ -362,20 +347,20 @@ async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamR
                 if part.get("type") != "output_text":
                     continue
                 text = part.get("text") or ""
-                await send("response.content_part.added", {
+                await sse.send_event("response.content_part.added", {
                     "item_id": item_id, "output_index": idx, "content_index": cidx,
                     "part": {"type": "output_text", "text": "", "annotations": []},
                 })
                 if text:
-                    await send("response.output_text.delta", {
+                    await sse.send_event("response.output_text.delta", {
                         "item_id": item_id, "output_index": idx,
                         "content_index": cidx, "delta": text,
                     })
-                await send("response.output_text.done", {
+                await sse.send_event("response.output_text.done", {
                     "item_id": item_id, "output_index": idx,
                     "content_index": cidx, "text": text,
                 })
-                await send("response.content_part.done", {
+                await sse.send_event("response.content_part.done", {
                     "item_id": item_id, "output_index": idx, "content_index": cidx,
                     "part": {"type": "output_text", "text": text, "annotations": []},
                 })
@@ -383,30 +368,29 @@ async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamR
             for sidx, summary in enumerate(item.get("summary") or []):
                 text = summary.get("text") or ""
                 if text:
-                    await send("response.reasoning_summary_text.delta", {
+                    await sse.send_event("response.reasoning_summary_text.delta", {
                         "item_id": item_id, "output_index": idx,
                         "summary_index": sidx, "delta": text,
                     })
-                await send("response.reasoning_summary_text.done", {
+                await sse.send_event("response.reasoning_summary_text.done", {
                     "item_id": item_id, "output_index": idx,
                     "summary_index": sidx, "text": text,
                 })
         elif itype == "function_call":
             args = item.get("arguments") or ""
             if args:
-                await send("response.function_call_arguments.delta", {
+                await sse.send_event("response.function_call_arguments.delta", {
                     "item_id": item_id, "output_index": idx, "delta": args,
                 })
-            await send("response.function_call_arguments.done", {
+            await sse.send_event("response.function_call_arguments.done", {
                 "item_id": item_id, "output_index": idx, "arguments": args,
             })
 
-        await send("response.output_item.done", {"output_index": idx, "item": item})
+        await sse.send_event("response.output_item.done", {"output_index": idx, "item": item})
 
     terminal = "response.completed" if resp.get("status") == "completed" else "response.incomplete"
-    await send(terminal, {"response": resp})
-    await out.write_eof()
-    return out
+    await sse.send_event(terminal, {"response": resp})
+    return sse.response
 
 
 __all__ = [

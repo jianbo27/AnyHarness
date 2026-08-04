@@ -405,31 +405,22 @@ class BaseAdapter:
         mgr_kwargs: dict[str, Any] = {}
         if fork_threshold_tokens is not None:
             mgr_kwargs["fork_threshold_tokens"] = fork_threshold_tokens
-        # Streaming storage: when stream_dir is set, the manager gets a TreeSink
-        # that appends an NDJSON event log per session (one file per sid), so the
-        # tree survives a crash and can be replayed/resumed. None = in-memory
-        # only (the default). fsync on for durability (one fsync/turn).
-        self._stream_dir = stream_dir
-        self._tree_sink: "TreeSink | None" = None
-        if stream_dir:
-            from anyharness.stream_sink import TreeSink
-            self._tree_sink = TreeSink(
-                stream_dir, fsync=os.environ.get("ANYHARNES_STREAM_FSYNC", "") == "1"
-            )
-            mgr_kwargs["sink"] = self._tree_sink
-        self.manager = TrajectoryManager(**mgr_kwargs)
-
         # Persistence: one owner for dump (TreeSink NDJSON, per-turn O(1)) +
         # export (read dump from disk → replay → linearize → Samples).
         from anyharness.persistence import TrajectoryPersistence
         self._persistence = TrajectoryPersistence(
             stream_dir=stream_dir,
             fsync=os.environ.get("ANYHARNES_STREAM_FSYNC", "") == "1",
-            fork_threshold=self.manager._fork_threshold,
+            fork_threshold=fork_threshold_tokens or 1024,
             upstream_is_server=isinstance(self.upstream, ServerUpstream),
             tokenizer=self.tokenizer,
             export_callback=export_callback,
         )
+        # The manager needs the TreeSink (for record_turn → sink.on_turn).
+        # Access it via the persistence owner, not a separate _tree_sink field.
+        if self._persistence.dump is not None:
+            mgr_kwargs["sink"] = self._persistence.dump
+        self.manager = TrajectoryManager(**mgr_kwargs)
 
         self.debug_callback: Callable[..., None] | None = debug_callback
         # Optional non-destructive export hook: fired at the end of export(sid)
@@ -1130,10 +1121,10 @@ class BaseAdapter:
         """
         if sid in self.store:
             raise ValueError(f"session_id {sid!r} already exists; sids must be unique per agent run")
-        if self._tree_sink is not None and self._tree_sink.file_exists(sid):
-            # Replay before registering: the sink reopens the same file in
-            # append mode, so new turns continue the existing event log.
-            applied = self.manager.replay(sid, self._tree_sink.file_path(sid))
+        if self._persistence.dump_file_exists(sid):
+            # Replay the dump before registering: the sink reopens the same file
+            # in append mode, so new turns continue the existing event log.
+            applied = self.manager.replay(sid, self._persistence.dump_file_path(sid))
             logger.info(
                 "[%s] resumed session %s from stream log: %d events replayed",
                 self.log_prefix, sid, applied,

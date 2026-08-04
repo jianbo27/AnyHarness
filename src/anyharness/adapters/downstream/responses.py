@@ -17,6 +17,7 @@ from aiohttp import web
 
 from anyharness.adapters.downstream.common import ToolMessage, block_from_dict
 from anyharness.adapters.downstream import tool_call_dict
+from anyharness.adapters.downstream.tools import parse_tool_args
 
 
 # ResponsesDownstream has moved to anyharness.adapters.downstream.impls
@@ -106,11 +107,7 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
         elif itype == "function_call":
             # assistant tool call — arguments is a JSON string
             args = item.get("arguments", "{}")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args) if args else {}
-                except (ValueError, TypeError):
-                    args = {"_raw": args}
+            args = parse_tool_args(args)
             # The wire-only call id is dropped here on purpose, exactly as the
             # messages-mode replay does via tool_call_dict: the tree matches
             # history by dict equality, so a generated assistant turn (whose id
@@ -187,11 +184,7 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
         if item_type == "function_call":
             has_tool_use = True
             args = _get(item, "arguments")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args) if args else {}
-                except (ValueError, TypeError):
-                    args = {"_raw": args}
+            args = parse_tool_args(args)
             blocks.append({
                 "type": "tool_use",
                 "id": _get(item, "call_id") or _get(item, "id") or "",
@@ -231,13 +224,9 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
                 has_tool_use = True
                 name = getattr(part, "name", None) if not isinstance(part, dict) else part.get("name")
                 args = getattr(part, "arguments", None) if not isinstance(part, dict) else part.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args) if args else {}
-                    except (ValueError, TypeError):
-                        args = {"_raw": args}
+                args = parse_tool_args(args)
                 call_id = getattr(part, "call_id", None) or getattr(part, "id", None) if not isinstance(part, dict) else part.get("call_id") or part.get("id")
-                blocks.append({"type": "tool_use", "id": call_id or "", "name": name or "tool", "input": args if isinstance(args, dict) else {}})
+                blocks.append({"type": "tool_use", "id": call_id or "", "name": name or "tool", "input": args})
             elif pt == "reasoning":
                 # reasoning content (vLLM may expose it)
                 summary = getattr(part, "summary", None) if not isinstance(part, dict) else part.get("summary")
@@ -247,12 +236,8 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if has_tool_use:
-        stop_reason = "tool_use"
-    elif status in ("incomplete", "failed"):
-        stop_reason = "max_tokens"
-    else:
-        stop_reason = "end_turn"
+    from anyharness.adapters.downstream.common import _synthesize_stop_reason
+    stop_reason = _synthesize_stop_reason(has_tool_use, status in ("incomplete", "failed"))
     blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 
@@ -325,36 +310,21 @@ async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamR
              (fn call)  response.function_call_arguments.delta / .done
            response.output_item.done
       -> response.completed
-    Every event carries a monotonic ``sequence_number``.
+    Every event carries a monotonic ``sequence_number`` (managed by SSEStream).
     """
-    out = web.StreamResponse(
-        status=200,
-        headers={
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-    await out.prepare(request)
-
-    seq = 0
-
-    async def send(event_type: str, payload: dict) -> None:
-        nonlocal seq
-        body = {"type": event_type, "sequence_number": seq, **payload}
-        seq += 1
-        await out.write(f"event: {event_type}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n".encode())
+    from anyharness.adapters.downstream.sse_renderer import SSEStream
+    sse = SSEStream(request)
+    await sse.prepare()
 
     items = resp.get("output") or []
     # response.created/in_progress advertise the response with output still empty.
     shell = {k: v for k, v in resp.items() if k != "output"}
-    await send("response.created", {"response": {**shell, "status": "in_progress", "output": []}})
-    await send("response.in_progress", {"response": {**shell, "status": "in_progress", "output": []}})
+    await sse.send_event("response.created", {"response": {**shell, "status": "in_progress", "output": []}})
+    await sse.send_event("response.in_progress", {"response": {**shell, "status": "in_progress", "output": []}})
 
     for idx, item in enumerate(items):
         itype = item.get("type")
-        await send("response.output_item.added", {"output_index": idx, "item": item})
+        await sse.send_event("response.output_item.added", {"output_index": idx, "item": item})
         item_id = item.get("id", "")
 
         if itype == "message":
@@ -362,20 +332,20 @@ async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamR
                 if part.get("type") != "output_text":
                     continue
                 text = part.get("text") or ""
-                await send("response.content_part.added", {
+                await sse.send_event("response.content_part.added", {
                     "item_id": item_id, "output_index": idx, "content_index": cidx,
                     "part": {"type": "output_text", "text": "", "annotations": []},
                 })
                 if text:
-                    await send("response.output_text.delta", {
+                    await sse.send_event("response.output_text.delta", {
                         "item_id": item_id, "output_index": idx,
                         "content_index": cidx, "delta": text,
                     })
-                await send("response.output_text.done", {
+                await sse.send_event("response.output_text.done", {
                     "item_id": item_id, "output_index": idx,
                     "content_index": cidx, "text": text,
                 })
-                await send("response.content_part.done", {
+                await sse.send_event("response.content_part.done", {
                     "item_id": item_id, "output_index": idx, "content_index": cidx,
                     "part": {"type": "output_text", "text": text, "annotations": []},
                 })
@@ -383,30 +353,29 @@ async def _responses_sse_stream(request: web.Request, resp: dict) -> web.StreamR
             for sidx, summary in enumerate(item.get("summary") or []):
                 text = summary.get("text") or ""
                 if text:
-                    await send("response.reasoning_summary_text.delta", {
+                    await sse.send_event("response.reasoning_summary_text.delta", {
                         "item_id": item_id, "output_index": idx,
                         "summary_index": sidx, "delta": text,
                     })
-                await send("response.reasoning_summary_text.done", {
+                await sse.send_event("response.reasoning_summary_text.done", {
                     "item_id": item_id, "output_index": idx,
                     "summary_index": sidx, "text": text,
                 })
         elif itype == "function_call":
             args = item.get("arguments") or ""
             if args:
-                await send("response.function_call_arguments.delta", {
+                await sse.send_event("response.function_call_arguments.delta", {
                     "item_id": item_id, "output_index": idx, "delta": args,
                 })
-            await send("response.function_call_arguments.done", {
+            await sse.send_event("response.function_call_arguments.done", {
                 "item_id": item_id, "output_index": idx, "arguments": args,
             })
 
-        await send("response.output_item.done", {"output_index": idx, "item": item})
+        await sse.send_event("response.output_item.done", {"output_index": idx, "item": item})
 
     terminal = "response.completed" if resp.get("status") == "completed" else "response.incomplete"
-    await send(terminal, {"response": resp})
-    await out.write_eof()
-    return out
+    await sse.send_event(terminal, {"response": resp})
+    return sse.response
 
 
 __all__ = [

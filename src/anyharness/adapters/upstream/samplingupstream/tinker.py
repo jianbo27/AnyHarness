@@ -28,6 +28,7 @@ from anyharness.trajectory import TurnRecord
 from anyharness.adapters.upstream.chunks import EncodedTextChunk
 from anyharness.adapters.wire_model import to_wire
 from anyharness.adapters.upstream.samplingupstream.core import (
+    _upstream_session,
     SamplingParams,
     SamplingResult,
     _DelegatingSamplingUpstream,
@@ -193,7 +194,7 @@ async def call_tinker_sample(
         seq_id = sid_state.get("seq_id", 0)
         sid_state["seq_id"] = seq_id + 1
 
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)) as sess:
+    async with _upstream_session(cfg.retrieve_timeout) as sess:
         jwt = await _tinker_get_jwt(sess, base, cfg.api_key or "",
                                     adapter._tinker_state, getattr(adapter, "_tinker_jwt_lock", None))
         ssid = await _tinker_get_sampling_session(sess, base, jwt, adapter._tinker_state, sid_state)
@@ -238,9 +239,15 @@ async def _tinker_retrieve_future(
     TM's response carries ``sequences`` at the TOP LEVEL (not nested under
     ``sample_output``); a reply without ``sequences`` means not-ready yet, so
     back off and retry until the deadline.
+
+    Uses the shared retry constants (_INITIAL_RETRY_DELAY/_MAX_RETRY_DELAY/
+    _RETRY_DELAY_RAMP) from core.py — was copy-pasted with mint's identical loop.
     """
+    from anyharness.adapters.upstream.samplingupstream.core import (
+        _INITIAL_RETRY_DELAY, _MAX_RETRY_DELAY, _RETRY_DELAY_RAMP,
+    )
     poll_timeout = adapter.config.tinker.retrieve_timeout
-    delay, waited = 0.5, 0.0
+    delay, waited = _INITIAL_RETRY_DELAY, 0.0
     while True:
         async with sess.post(
             f"{base}/retrieve_future", json={"request_id": request_id}, headers=headers
@@ -255,7 +262,7 @@ async def _tinker_retrieve_future(
             raise RuntimeError(f"tinker future {request_id} not ready after {poll_timeout}s")
         await asyncio.sleep(delay)
         waited += delay
-        delay = min(delay * 1.5, 5.0)
+        delay = min(delay * _RETRY_DELAY_RAMP, _MAX_RETRY_DELAY)
 
 
 __all__ = ["TinkerUpstream", "call_tinker_sample", "_tinker_get_jwt",

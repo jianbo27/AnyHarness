@@ -162,10 +162,8 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
                 fn = tc.get("function") or {}
                 args = fn.get("arguments")
                 if isinstance(args, str):
-                    try:
-                        args = json.loads(args or "{}")
-                    except json.JSONDecodeError:
-                        args = {"_raw_arguments": args}
+                    from anyharness.adapters.downstream.tools import parse_tool_args
+                    args = parse_tool_args(args)
                 tid = tc.get("id") or f"call_{counter}"
                 counter += 1
                 pending_ids.append(tid)
@@ -258,12 +256,8 @@ def _build_reply_parts(
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if parsed.tool_uses:
-        stop_reason = "tool_use"
-    elif finish == "length":
-        stop_reason = "max_tokens"
-    else:
-        stop_reason = "end_turn"
+    from anyharness.adapters.downstream.common import _synthesize_stop_reason
+    stop_reason = _synthesize_stop_reason(bool(parsed.tool_uses), finish == "length")
 
     manager_message: dict[str, Any] = {"role": "assistant", "content": parsed.text or ""}
     if parsed.reasoning:
@@ -294,15 +288,9 @@ async def _render_stream(request, blocks, stop_reason, in_tok, out_tok) -> web.S
     """Stream blocks back as an Anthropic Messages SSE response: message_start,
     (content_block_start, content_block_delta, content_block_stop)*N,
     message_delta, message_stop."""
-    out = web.StreamResponse(
-        status=200,
-        headers={
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        },
-    )
-    await out.prepare(request)
+    from anyharness.adapters.downstream.sse_renderer import SSEStream
+    sse = SSEStream(request)
+    await sse.prepare()
 
     ms_data = {
         "type": "message_start",
@@ -317,7 +305,7 @@ async def _render_stream(request, blocks, stop_reason, in_tok, out_tok) -> web.S
             "usage": {"input_tokens": in_tok, "output_tokens": 0},
         },
     }
-    await out.write(f"event: message_start\ndata: {json.dumps(ms_data, ensure_ascii=False)}\n\n".encode())
+    await sse.send_event_raw("message_start", ms_data)
 
     for idx, block in enumerate(blocks):
         bt = block["type"]
@@ -334,24 +322,18 @@ async def _render_stream(request, blocks, stop_reason, in_tok, out_tok) -> web.S
                 "partial_json": json.dumps(block["input"], ensure_ascii=False),
             }
 
-        cbs_data = {"type": "content_block_start", "index": idx, "content_block": start}
-        await out.write(f"event: content_block_start\ndata: {json.dumps(cbs_data, ensure_ascii=False)}\n\n".encode())
-
-        cbd_data = {"type": "content_block_delta", "index": idx, "delta": delta}
-        await out.write(f"event: content_block_delta\ndata: {json.dumps(cbd_data, ensure_ascii=False)}\n\n".encode())
-
-        cbe_data = {"type": "content_block_stop", "index": idx}
-        await out.write(f"event: content_block_stop\ndata: {json.dumps(cbe_data, ensure_ascii=False)}\n\n".encode())
+        await sse.send_event_raw("content_block_start", {"type": "content_block_start", "index": idx, "content_block": start})
+        await sse.send_event_raw("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": delta})
+        await sse.send_event_raw("content_block_stop", {"type": "content_block_stop", "index": idx})
 
     md_data = {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
         "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
     }
-    await out.write(f"event: message_delta\ndata: {json.dumps(md_data, ensure_ascii=False)}\n\n".encode())
-
-    mst_data = {"type": "message_stop"}
-    await out.write(f"event: message_stop\ndata: {json.dumps(mst_data, ensure_ascii=False)}\n\n".encode())
+    await sse.send_event_raw("message_delta", md_data)
+    await sse.send_event_raw("message_stop", {"type": "message_stop"})
+    return sse.response
 
     return out
 

@@ -93,7 +93,8 @@ class Config:
         self.model_path = os.environ.get("MODEL_PATH") or None
         self.adapter_port = int(os.environ.get("ADAPTER_PORT", "18080"))
         self.claude_model = os.environ.get("CLAUDE_MODEL", "slime-actor")
-        # which harness drives the agent CLI: "claude" (default) or "pi".
+        # which harness drives the agent CLI: "claude" (default), "pi", "codex",
+        # "opencode", or "forward" (no harness — adapter serves any HTTP client).
         self.harness = os.environ.get("HARNESS", "claude").strip().lower()
         # Per-harness config (model + binary path) is owned by HarnessConfig
         # (harness/harness_config.py); Config stops reading per-harness model env
@@ -116,6 +117,11 @@ class Config:
         # NDJSON event log under this dir so the routing tree survives a crash
         # and can be replayed/resumed. None = in-memory only (default).
         self.stream_dir = os.environ.get("ANYHARNES_STREAM_DIR") or None
+        # Incremental dump: after each turn, re-linearize + rewrite
+        # trajectories.jsonl so the file is always up-to-date (not gated behind
+        # harness completion). Default off; on for forward mode.
+        self.incremental_dump = os.environ.get("ANYHARNES_INCREMENTAL_DUMP", "") == "1"
+        self.dump_dir = os.environ.get("ANYHARNES_DUMP_DIR") or self.output_dir
 
         # Per-upstream-mode config: one UpstreamConfig subclass per mode, built
         # from the unified ANYHARNES_* env set (base_url/api_key/model/
@@ -187,7 +193,8 @@ class Config:
                 "tinker-slash-asample, or sglang-slash-generate for token-level data, "
                 "or unset ANYHARNES_LOGPROBS_OUTPUT_TOPK"
             )
-        if not self.prompt:
+        # PROMPT is not required in forward mode (no harness to drive).
+        if self.harness != "forward" and not self.prompt:
             raise ValueError("PROMPT env var is required")
 
 
@@ -317,11 +324,17 @@ def build_adapter(cfg: Config, tokenizer: Any) -> Any:
         reasoning_parser=cfg.reasoning_parser,
         fork_threshold_tokens=cfg.fork_threshold_tokens,
         stream_dir=cfg.stream_dir,
+        incremental_dump=cfg.incremental_dump or cfg.harness == "forward",
+        dump_dir=cfg.dump_dir,
     )
 
 
 def build_harness(cfg: Config):
-    """Build the agent CLI harness selected by ``HARNESS`` (claude | pi | codex)."""
+    """Build the agent CLI harness selected by ``HARNESS`` (claude | pi | codex
+    | opencode | forward). Returns None for forward mode (no harness — the
+    adapter serves any HTTP client)."""
+    if cfg.harness == "forward":
+        return None
     if cfg.harness == "pi":
         return PiHarness()
     if cfg.harness == "codex":
@@ -329,7 +342,7 @@ def build_harness(cfg: Config):
     if cfg.harness == "opencode":
         return OpencodeHarness()
     if cfg.harness != "claude":
-        raise ValueError(f"HARNESS must be 'claude', 'pi', 'codex', or 'opencode', got {cfg.harness!r}")
+        raise ValueError(f"HARNESS must be 'claude', 'pi', 'codex', 'opencode', or 'forward', got {cfg.harness!r}")
     return ClaudeCodeHarness()
 
 
@@ -353,30 +366,39 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
     try:
         session_id = session_id or secrets.token_hex(8)
         adapter.open_session(session_id)
-        # Export to the ambient env so a custom claude binary can reach the
-        # adapter (the real claude CLI uses ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN
-        # passed via the harness command env; ADAPTER_URL/AUTH are for test
-        # stand-ins and reproducibility).
         os.environ["ADAPTER_AUTH"] = session_id
         os.environ["ADAPTER_URL"] = server.url
-        # The adapter (background thread) routes requests to the trajectory tree
-        # by session id; expose it so _request_session_id reads it instead of
-        # overloading the auth credential (which must be the real upstream key).
         os.environ["SLIME_SESSION_ID"] = session_id
 
         harness = build_harness(cfg)
-        from anyharness.harness.base import RunConfig
-        rc = RunConfig(
-            workdir=os.getcwd(),
-            session_id=session_id,
-            adapter_url=server.url,
-            prompt=cfg.prompt,
-            time_budget_sec=cfg.time_budget_sec,
-            model=harness.model,
-            harness_args=cfg.harness_args,
-        )
-        exit_code = await harness.run(rc)
-        logger.info("harness exit_code=%d", exit_code)
+
+        if harness is None:
+            # Forward-only mode: no harness CLI. The adapter serves /v1/messages
+            # (and /v1/chat/completions, /v1/responses) to any HTTP client.
+            # Block until the time budget expires or SIGINT. Incremental dump is
+            # auto-on (the adapter writes trajectories.jsonl after each turn).
+            logger.info(
+                "[%s] forward mode: adapter serving at %s, sid=%s, "
+                "waiting for HTTP clients (budget=%ds)",
+                "anyharness", server.url, session_id, cfg.time_budget_sec,
+            )
+            try:
+                await asyncio.sleep(cfg.time_budget_sec)
+            except KeyboardInterrupt:
+                logger.info("forward mode: interrupted, dumping final trajectory")
+        else:
+            from anyharness.harness.base import RunConfig
+            rc = RunConfig(
+                workdir=os.getcwd(),
+                session_id=session_id,
+                adapter_url=server.url,
+                prompt=cfg.prompt,
+                time_budget_sec=cfg.time_budget_sec,
+                model=harness.model,
+                harness_args=cfg.harness_args,
+            )
+            exit_code = await harness.run(rc)
+            logger.info("harness exit_code=%d", exit_code)
 
         # Explicit three-step lifecycle (replaces the old finish_session):
         # export (non-destructive linearize -> Samples, tree stays) -> dump ->
@@ -385,13 +407,6 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
         samples = adapter.export(
             session_id, base_sample=Sample(index=0), reward=0.0
         )
-        # Dump the trajectory so programmatic callers (and main()) see it on disk.
-        # Token-level backends (sglang/mint/tinker) carry real tokens+logprobs in
-        # each Sample -> dump_samples writes them. Messages-style backends
-        # (messages/chat/responses) have empty token arrays (output_ids==[]) so
-        # the token dump carries only prompt+response text; we ALSO write the
-        # message-level SFT schema (glm52 + openai_wire flavors) so the full
-        # conversation with tool calls is captured regardless of datasets version.
         if cfg.upstream_mode in ("messages", "chat", "responses"):
             from .dump import dump_samples_sft
 

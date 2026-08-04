@@ -337,6 +337,8 @@ class BaseAdapter:
         debug_callback: Callable[..., None] | None = None,
         stream_dir: str | None = None,
         export_callback: Callable[[str, list], None] | None = None,
+        incremental_dump: bool = False,
+        dump_dir: str | None = None,
     ) -> None:
         self.tokenizer = AdapterTokenizer(tokenizer) if tokenizer is not None else tokenizer
         # The single source of truth for all run settings. Defaults to a Config()
@@ -424,6 +426,11 @@ class BaseAdapter:
         # finish_session. CLI passes None (it does its own dump). Mirrors the
         # debug_callback's try/except + logger.exception guard (see _fire_export_callback).
         self.export_callback: Callable[[str, list], None] | None = export_callback
+        # Incremental dump: after each record_turn, re-linearize the tree and
+        # rewrite trajectories.jsonl so the file is always up-to-date (not gated
+        # behind harness completion). Overwrites (each call is a full snapshot).
+        self._incremental_dump = incremental_dump
+        self._dump_dir = dump_dir
         # Per-sid upstream-protocol state lives in self._registry (mint/tinker
         # slices + their locks); the adapter-level config (model_id/base_model/
         # JWT + their locks) is set in _build_upstream only for mint/tinker.
@@ -1507,6 +1514,19 @@ class BaseAdapter:
                 response_message=reply.manager_message,
                 metadata={"sid": sid, "tools": tools_schema},
             )
+            # Incremental dump: re-linearize + rewrite trajectories.jsonl after
+            # each turn so the file is always up-to-date (not gated behind harness
+            # completion). Non-destructive (peek_trajectory keeps the tree).
+            if self._incremental_dump and self._dump_dir:
+                try:
+                    from anyharness.types import Sample
+                    from anyharness.dump import dump_samples
+                    samples = self.export(sid, base_sample=Sample(index=0))
+                    dump_samples(samples, self._dump_dir)
+                except Exception:
+                    self.logger.exception(
+                        "[%s] sid=%s incremental dump failed", self.log_prefix, sid
+                    )
             return response
         finally:
             self.inflight.get(sid, set()).discard(task)

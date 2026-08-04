@@ -90,7 +90,7 @@ class ToolArg(WireModel):
         if isinstance(a, str):
             try:
                 return json.loads(a or "{}")
-            except json.JSONDecodeError:
+            except (ValueError, TypeError):
                 return {"_raw": a}
         return a or {}
 
@@ -103,6 +103,29 @@ class ToolArg(WireModel):
         if isinstance(a, dict):
             return json.dumps(a, ensure_ascii=False)
         return json.dumps(a or {}, ensure_ascii=False)
+
+
+def parse_tool_args(args: Any) -> dict:
+    """Parse a tool-call arguments value (dict or JSON string) to a dict.
+
+    Free-function sibling of :meth:`ToolArg.as_dict` — call sites that work on
+    raw values (not ToolArg instances) use this. Replaces 6 inline
+    ``json.loads(args) -> dict + fallback`` blocks that had drifted in parse
+    syntax, exception handling, and fallback key name. Now all use this one.
+
+    * dict -> returned as-is
+    * JSON string -> parsed (``json.loads(args or "{}")``)
+    * parse failure -> ``{"_raw": <str>}``
+    * other (None/int/etc.) -> ``{}``
+    """
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str):
+        try:
+            return json.loads(args or "{}")
+        except (ValueError, TypeError):
+            return {"_raw": args}
+    return {}
 
 
 class ToolCall(WireModel):
@@ -210,4 +233,5 @@ __all__ = [
     "ToolCallParam",
     "tool_def_from_dict",
     "tool_call_from_dict",
+    "parse_tool_args",
 ]

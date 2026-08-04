@@ -17,6 +17,7 @@ from aiohttp import web
 
 from anyharness.adapters.downstream.common import ToolMessage, block_from_dict
 from anyharness.adapters.downstream import tool_call_dict
+from anyharness.adapters.downstream.tools import parse_tool_args
 
 
 # ResponsesDownstream has moved to anyharness.adapters.downstream.impls
@@ -106,11 +107,7 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
         elif itype == "function_call":
             # assistant tool call — arguments is a JSON string
             args = item.get("arguments", "{}")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args) if args else {}
-                except (ValueError, TypeError):
-                    args = {"_raw": args}
+            args = parse_tool_args(args)
             # The wire-only call id is dropped here on purpose, exactly as the
             # messages-mode replay does via tool_call_dict: the tree matches
             # history by dict equality, so a generated assistant turn (whose id
@@ -187,11 +184,7 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
         if item_type == "function_call":
             has_tool_use = True
             args = _get(item, "arguments")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args) if args else {}
-                except (ValueError, TypeError):
-                    args = {"_raw": args}
+            args = parse_tool_args(args)
             blocks.append({
                 "type": "tool_use",
                 "id": _get(item, "call_id") or _get(item, "id") or "",
@@ -231,13 +224,9 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
                 has_tool_use = True
                 name = getattr(part, "name", None) if not isinstance(part, dict) else part.get("name")
                 args = getattr(part, "arguments", None) if not isinstance(part, dict) else part.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args) if args else {}
-                    except (ValueError, TypeError):
-                        args = {"_raw": args}
+                args = parse_tool_args(args)
                 call_id = getattr(part, "call_id", None) or getattr(part, "id", None) if not isinstance(part, dict) else part.get("call_id") or part.get("id")
-                blocks.append({"type": "tool_use", "id": call_id or "", "name": name or "tool", "input": args if isinstance(args, dict) else {}})
+                blocks.append({"type": "tool_use", "id": call_id or "", "name": name or "tool", "input": args})
             elif pt == "reasoning":
                 # reasoning content (vLLM may expose it)
                 summary = getattr(part, "summary", None) if not isinstance(part, dict) else part.get("summary")

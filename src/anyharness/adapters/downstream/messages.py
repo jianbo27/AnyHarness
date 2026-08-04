@@ -162,10 +162,8 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
                 fn = tc.get("function") or {}
                 args = fn.get("arguments")
                 if isinstance(args, str):
-                    try:
-                        args = json.loads(args or "{}")
-                    except json.JSONDecodeError:
-                        args = {"_raw_arguments": args}
+                    from anyharness.adapters.downstream.tools import parse_tool_args
+                    args = parse_tool_args(args)
                 tid = tc.get("id") or f"call_{counter}"
                 counter += 1
                 pending_ids.append(tid)

@@ -110,7 +110,7 @@ def test_parse_tool_uses_no_tool_call_returns_empty(monkeypatch):
 
 
 def test_parse_tool_uses_ill_formed_args(monkeypatch):
-    """A JSON arguments string that won't parse -> ill_formed + _raw_arguments."""
+    """A JSON arguments string that won't parse -> ill_formed + _raw."""
 
     class _BadCall:
         name = "read"
@@ -140,7 +140,7 @@ def test_parse_tool_uses_ill_formed_args(monkeypatch):
 
     _, calls, ill = parse_tool_uses("<tool>", TOOLS, "qwen3_xml")
     assert ill is True
-    assert calls[0]["input"] == {"_raw_arguments": "not json{{"}
+    assert calls[0]["input"] == {"_raw": "not json{{"}
 
 
 def test_parse_tool_uses_no_parser_no_tools():

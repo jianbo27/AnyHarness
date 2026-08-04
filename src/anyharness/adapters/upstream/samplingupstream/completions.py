@@ -15,6 +15,7 @@ import aiohttp
 
 from anyharness.trajectory import MASK_LOGPROB, TopkLogprobs, TurnRecord
 from anyharness.adapters.upstream.samplingupstream.core import (
+    _upstream_session,
     SamplingParams,
     SamplingResult,
     _DelegatingSamplingUpstream,
@@ -203,9 +204,9 @@ async def call_completions(
         headers["Authorization"] = f"Bearer {api_key}"
     extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
     headers.update(extra)
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
+    # session built via _upstream_session
 
-    async with aiohttp.ClientSession(timeout=timeout) as sess:
+    async with _upstream_session(cfg.retrieve_timeout) as sess:
         async with sess.post(f"{base_url}/completions", json=payload, headers=headers) as r:
             if r.status >= 400:
                 text = await r.text()

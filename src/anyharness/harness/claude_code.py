@@ -43,11 +43,12 @@ class ClaudeCodeHarness(Harness):
 
     # Assumption: the `claude` CLI is installed and on PATH before run() is
     # called. Override the binary with CLAUDE_BIN (default "claude") if it
-    # lives elsewhere.
-    claude_bin_env = "CLAUDE_BIN"
+    # lives elsewhere. The config reads env once; model override is for tests.
 
     def __init__(self, *, model: str | None = None) -> None:
-        self.model = model or os.environ.get("CLAUDE_MODEL", "slime-actor")
+        from .harness_config import harness_config_for
+        self.config = harness_config_for("claude")
+        self.model = model or self.config.model
 
     async def write_config(self, workdir: str, adapter_url: str, session_id: str) -> None:
         """Pre-ack bypass-permissions so claude starts headless.
@@ -87,7 +88,7 @@ class ClaudeCodeHarness(Harness):
             logger.warning("write_config failed (continuing); bypass-permissions may prompt")
 
     def build_command(self, prompt: str, harness_args: tuple[str, ...] = ()) -> str:
-        claude_bin = os.environ.get(self.claude_bin_env, "claude")
+        claude_bin = self.config.bin_path()
         cmd = f"{shlex.quote(claude_bin)} -p {shlex.quote(prompt)} {self.launch_flags}"
         if harness_args:
             cmd += " " + " ".join(shlex.quote(a) for a in harness_args)

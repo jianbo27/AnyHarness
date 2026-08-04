@@ -95,13 +95,11 @@ class Config:
         self.claude_model = os.environ.get("CLAUDE_MODEL", "slime-actor")
         # which harness drives the agent CLI: "claude" (default) or "pi".
         self.harness = os.environ.get("HARNESS", "claude").strip().lower()
-        # pi harness: model id + provider api shape (anthropic-messages default).
-        self.pi_model = os.environ.get("PI_MODEL", "qwen3-9b")
-        self.pi_api = os.environ.get("PI_API", "anthropic-messages")
-        # codex harness: model id (codex speaks the Responses API at /v1/responses).
-        self.codex_model = os.environ.get("CODEX_MODEL", "gpt-5.6-sol")
-        # opencode harness: model id (opencode speaks OpenAI chat-completions).
-        self.opencode_model = os.environ.get("OPENCODE_MODEL", "qwen3-9b")
+        # Per-harness config (model + binary path) is owned by HarnessConfig
+        # (harness/harness_config.py); Config stops reading per-harness model env
+        # vars here — the harness ctor reads them via harness_config_for.
+        # claude_model kept as a flat attr for backward compat (read by build_harness
+        # as a fallback; the harness ctor is the real source now).
         # passthrough args forwarded verbatim to the harness CLI (after -- on the
         # anyharness command line, plus HARNESS_ARGS env). main() merges the --
         # argv tail in; Config only seeds from env so it's never empty-of-context.
@@ -325,14 +323,14 @@ def build_adapter(cfg: Config, tokenizer: Any) -> Any:
 def build_harness(cfg: Config):
     """Build the agent CLI harness selected by ``HARNESS`` (claude | pi | codex)."""
     if cfg.harness == "pi":
-        return PiHarness(model=cfg.pi_model, api=cfg.pi_api)
+        return PiHarness()
     if cfg.harness == "codex":
-        return CodexHarness(model=cfg.codex_model)
+        return CodexHarness()
     if cfg.harness == "opencode":
-        return OpencodeHarness(model=cfg.opencode_model)
+        return OpencodeHarness()
     if cfg.harness != "claude":
         raise ValueError(f"HARNESS must be 'claude', 'pi', 'codex', or 'opencode', got {cfg.harness!r}")
-    return ClaudeCodeHarness(model=cfg.claude_model)
+    return ClaudeCodeHarness()
 
 
 async def run_once(cfg: Config, *, session_id: str | None = None) -> list:

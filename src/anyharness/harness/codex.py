@@ -29,7 +29,9 @@ class CodexHarness(Harness):
     name = "codex"
 
     def __init__(self, *, model: str | None = None) -> None:
-        self.model = model or os.environ.get("CODEX_MODEL", "gpt-5.6-sol")
+        from .harness_config import harness_config_for
+        self.config = harness_config_for("codex")
+        self.model = model or self.config.model
 
     async def write_config(self, workdir: str, adapter_url: str, session_id: str) -> None:
         """Write ~/.codex/config.toml with an `ah` provider pointing at the adapter.
@@ -58,7 +60,7 @@ class CodexHarness(Harness):
             logger.warning("codex write_config failed (continuing)")
 
     def build_command(self, prompt: str, harness_args: tuple[str, ...] = ()) -> str:
-        codex_bin = os.environ.get("CODEX_BIN", "codex")
+        codex_bin = self.config.bin_path()
         cmd = f"{shlex.quote(codex_bin)} exec -m {shlex.quote(self.model)} {shlex.quote(prompt)}"
         if harness_args:
             cmd += " " + " ".join(shlex.quote(a) for a in harness_args)

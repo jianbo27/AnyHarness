@@ -247,12 +247,8 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if has_tool_use:
-        stop_reason = "tool_use"
-    elif status in ("incomplete", "failed"):
-        stop_reason = "max_tokens"
-    else:
-        stop_reason = "end_turn"
+    from anyharness.adapters.downstream.common import _synthesize_stop_reason
+    stop_reason = _synthesize_stop_reason(has_tool_use, status in ("incomplete", "failed"))
     blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 

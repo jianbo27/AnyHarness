@@ -258,12 +258,8 @@ def _build_reply_parts(
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if parsed.tool_uses:
-        stop_reason = "tool_use"
-    elif finish == "length":
-        stop_reason = "max_tokens"
-    else:
-        stop_reason = "end_turn"
+    from anyharness.adapters.downstream.common import _synthesize_stop_reason
+    stop_reason = _synthesize_stop_reason(bool(parsed.tool_uses), finish == "length")
 
     manager_message: dict[str, Any] = {"role": "assistant", "content": parsed.text or ""}
     if parsed.reasoning:

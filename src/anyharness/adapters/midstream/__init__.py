@@ -292,13 +292,15 @@ class BaseAdapter:
         self.responses_downstream = ResponsesDownstream(self)
         self.tool_parser = tool_parser
         self.reasoning_parser = reasoning_parser
-        self.store: dict[str, Any] = {}
-        self.inflight: dict[str, set[asyncio.Task]] = {}
-        self.closed: set[str] = set()
-        # tools_schema the model saw at rollout, keyed by sid (first-wins: tools
-        # don't change within a session). Surfaced onto message-level SFT samples
-        # by get_trajectory_messages so the dumped record keeps the tool defs.
-        self._sid_tools: dict[str, list[dict] | None] = {}
+        # Cohesive owners for the two session concerns (was 8+ scattered
+        # dicts/sets on the adapter): _resolver derives the sid from a request
+        # (env > body.metadata > Bearer > x-api-key > anon-uuid), _registry
+        # holds all per-sid state (session/inflight/closed/tools/turn-count/
+        # mint+tinker per-sid slices). The old field names below are delegated
+        # live-dict properties so existing call sites + tests keep working.
+        from anyharness.session import SessionIdResolver, SessionRegistry
+        self._resolver = SessionIdResolver()
+        self._registry = SessionRegistry()
         self.app = web.Application(client_max_size=64 * 1024 * 1024)
 
         # one manager shared across all sids; per-sid trees live inside it.
@@ -327,19 +329,11 @@ class BaseAdapter:
         # finish_session. CLI passes None (it does its own dump). Mirrors the
         # debug_callback's try/except + logger.exception guard (see _fire_export_callback).
         self.export_callback: Callable[[str, list], None] | None = export_callback
-        # Per-sid upstream-protocol state for the mint/tinker backends
-        # (sampling_session_id + seq_id, isolated per sid so concurrent sessions
-        # don't share an upstream sampling session). Initialized empty here so
-        # close() can pop unconditionally even in non-mint/tinker modes; the
-        # mode-specific adapter-level config (model_id/base_model/JWT) is set in
-        # _build_upstream only for mint/tinker.
-        self._mint_sessions: dict[str, dict] = {}
-        self._mint_locks: dict[str, asyncio.Lock] = {}
-        self._tinker_sessions: dict[str, dict] = {}
-        self._tinker_locks: dict[str, asyncio.Lock] = {}
+        # Per-sid upstream-protocol state lives in self._registry (mint/tinker
+        # slices + their locks); the adapter-level config (model_id/base_model/
+        # JWT + their locks) is set in _build_upstream only for mint/tinker.
         # per-sid turn cap: return 429 to kill the run once exceeded
         self.max_turns_per_sid: int | None = max_turns_per_sid
-        self._sid_turn_count: dict[str, int] = {}
         # inbound auth headers (Authorization / x-api-key) captured per-turn in
         # _run_turn and forwarded to the messages upstream so it can authenticate.
         self._inbound_auth: dict[str, str] = {}
@@ -366,18 +360,14 @@ class BaseAdapter:
             # turns, so concurrent sessions MUST be isolated).
             self._mint_state = {"model_id": self.config.mint.model_id or "",
                                 "base_model": self.config.mint.base_model or ""}
-            self._mint_sessions: dict[str, dict[str, Any]] = {}
-            self._mint_locks: dict[str, asyncio.Lock] = {}
-            self._mint_lock = asyncio.Lock()  # guards the _mint_locks dict growth
+            self._mint_lock = asyncio.Lock()  # guards per-sid dict growth (unused now)
             return MintUpstream(self)
         if mode == "tinker-slash-asample":
             # Adapter-level: base_model (read-only) + JWT (api-key-scoped, has TTL,
             # safe to share across sids). sampling_session_id + seq_id live per-sid
-            # in _tinker_sessions (upstream sampling session holds cross-turn state).
+            # in the registry (upstream sampling session holds cross-turn state).
             self._tinker_state = {"base_model": self.config.tinker.base_model
                                   or self.config.tinker.model_id or ""}
-            self._tinker_sessions: dict[str, dict[str, Any]] = {}
-            self._tinker_locks: dict[str, asyncio.Lock] = {}
             self._tinker_lock = asyncio.Lock()
             # Adapter-level lock guarding the JWT fetch (api-key-scoped, shared
             # across sids) against a concurrent first-turn race.
@@ -1182,47 +1172,56 @@ class BaseAdapter:
         crash/restart. Use :meth:`export` first if you want the Samples.
         """
         await self.shutdown_session(sid, wait_timeout=wait_timeout)
-        self.store.pop(sid, None)
-        self._sid_tools.pop(sid, None)
         self.manager.drop_session(sid)
-        # Drop the per-sid upstream-protocol state (mint/tinker sampling_session +
-        # seq_id) so a reopened sid starts fresh, not reusing a stale upstream
-        # sampling session. The adapter-level config (model_id/base_model/JWT)
-        # stays — it's keyed by the api key, not the sid.
-        self._mint_sessions.pop(sid, None); self._mint_locks.pop(sid, None)
-        self._tinker_sessions.pop(sid, None); self._tinker_locks.pop(sid, None)
+        # Release ALL per-sid state via the registry (session + inflight +
+        # closed + tools + turn count + mint/tinker slices). One call drops
+        # everything; the adapter-level config (model_id/base_model/JWT) stays —
+        # it's keyed by the api key, not the sid. release() also pops the turn
+        # count (close() previously leaked it, tripping the cap on a reopened sid).
+        self._registry.release(sid)
         # Flush + close the stream-log handle for this sid. The file persists
         # (it's the recovery record; trajectories.jsonl is the consumed data).
         if self._tree_sink is not None:
             self._tree_sink.close(sid)
 
     def _mint_session_state(self, sid: str | None) -> tuple[dict, "asyncio.Lock"]:
-        """Return (per-sid state dict, lock) for the mint upstream, creating it
-        on first use. The state holds ``sampling_session_id`` + ``seq_id`` —
-        isolated per sid so concurrent sessions don't share an upstream sampling
-        session (which holds cross-turn state). The lock guards the first-turn
-        sampling-session bootstrap against a same-sid race."""
-        return self._per_sid_state("_mint_sessions", "_mint_locks", sid)
+        """Per-sid mint state (sampling_session_id + seq_id) + its lock. Delegates
+        to the registry (which owns the per-sid slices; mint/tinker call this)."""
+        return self._registry.mint_state(sid)
 
     def _tinker_session_state(self, sid: str | None) -> tuple[dict, "asyncio.Lock"]:
-        """Same as :meth:`_mint_session_state` for the tinker upstream. The JWT
-        is adapter-level (api-key-scoped, has TTL); only sampling_session_id +
-        seq_id are per-sid here."""
-        return self._per_sid_state("_tinker_sessions", "_tinker_locks", sid)
+        """Per-sid tinker state (sampling_session_id + seq_id) + its lock. Delegates
+        to the registry; the JWT is adapter-level (api-key-scoped, has TTL)."""
+        return self._registry.tinker_state(sid)
 
-    def _per_sid_state(
-        self, sessions_attr: str, locks_attr: str, sid: str | None
-    ) -> tuple[dict, "asyncio.Lock"]:
-        sid = sid or f"anon-{uuid.uuid4().hex}"
-        sessions: dict[str, dict] = getattr(self, sessions_attr)
-        locks: dict[str, asyncio.Lock] = getattr(self, locks_attr)
-        if sid in sessions:
-            return sessions[sid], locks[sid]
-        # Lazily create under the per-adapter lock so two concurrent first-turns
-        # for the same sid don't both create. (Hot path after first turn: no lock.)
-        sessions[sid] = {}
-        locks[sid] = asyncio.Lock()
-        return sessions[sid], locks[sid]
+    # -- delegated live-dict properties (compat for tests + external reads) ----
+    # The registry owns the state; these return its internal dicts BY REFERENCE so
+    # existing `adapter.store[sid] = ...` / `sid in adapter.store` / `.pop` /
+    # `_mint_sessions["x"]["seq_id"]` work unchanged. New code should use the
+    # registry's typed methods; these views are the migration bridge.
+    @property
+    def store(self) -> dict[str, Any]:
+        return self._registry._sessions
+
+    @property
+    def inflight(self) -> dict[str, set]:
+        return self._registry._inflight
+
+    @property
+    def closed(self) -> set:
+        return self._registry._closed
+
+    @property
+    def _sid_tools(self) -> dict[str, Any]:
+        return self._registry._tools
+
+    @property
+    def _mint_sessions(self) -> dict[str, dict]:
+        return self._registry._mint
+
+    @property
+    def _tinker_sessions(self) -> dict[str, dict]:
+        return self._registry._tinker
 
     async def finish_session(
         self,
@@ -1258,7 +1257,7 @@ class BaseAdapter:
         cap = self.max_turns_per_sid
         if cap is None:
             return None
-        prior = self._sid_turn_count.get(sid, 0)
+        prior = self._registry.turn_count(sid)
         if prior >= cap:
             self.logger.warning("[%s] sid=%s exceeded max_turns_per_sid=%d; killing run", self.log_prefix, sid, cap)
             return web.json_response(
@@ -1270,7 +1269,7 @@ class BaseAdapter:
                 },
                 status=429,
             )
-        self._sid_turn_count[sid] = prior + 1
+        self._registry.inc_turn_count(sid)
         return None
 
     def _run_debug_callback(self, sid, translated, tools_schema, manager_message, turn) -> None:
@@ -1477,7 +1476,6 @@ class BaseAdapter:
         surface it onto the emitted Sample (the tree node also carries it in
         record_turn metadata as a second, adapter-independent source).
         """
-        if sid not in self._sid_tools:
-            self._sid_tools[sid] = tools_schema
+        self._registry.capture_tools(sid, tools_schema)
 
 

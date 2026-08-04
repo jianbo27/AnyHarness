@@ -245,6 +245,7 @@ class BaseAdapter:
         max_turns_per_sid: int | None = None,
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
+        stream_dir: str | None = None,
     ) -> None:
         self.tokenizer = AdapterTokenizer(tokenizer) if tokenizer is not None else tokenizer
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
@@ -301,9 +302,21 @@ class BaseAdapter:
 
         # one manager shared across all sids; per-sid trees live inside it.
         # fork_threshold_tokens left None means the manager uses its own default.
-        mgr_kwargs: dict[str, int] = {}
+        mgr_kwargs: dict[str, Any] = {}
         if fork_threshold_tokens is not None:
             mgr_kwargs["fork_threshold_tokens"] = fork_threshold_tokens
+        # Streaming storage: when stream_dir is set, the manager gets a TreeSink
+        # that appends an NDJSON event log per session (one file per sid), so the
+        # tree survives a crash and can be replayed/resumed. None = in-memory
+        # only (the default). fsync on for durability (one fsync/turn).
+        self._stream_dir = stream_dir
+        self._tree_sink: "TreeSink | None" = None
+        if stream_dir:
+            from anyharness.stream_sink import TreeSink
+            self._tree_sink = TreeSink(
+                stream_dir, fsync=os.environ.get("ANYHARNES_STREAM_FSYNC", "") == "1"
+            )
+            mgr_kwargs["sink"] = self._tree_sink
         self.manager = TrajectoryManager(**mgr_kwargs)
 
         self.debug_callback: Callable[..., None] | None = debug_callback
@@ -1002,9 +1015,24 @@ class BaseAdapter:
         sampling_defaults: dict | None = None,
         max_context_tokens: int = 0,
     ) -> None:
-        """Register a fresh per-sid Session; sids must be unique."""
+        """Register a fresh per-sid Session; sids must be unique.
+
+        Streaming-storage resume: if a stream file for ``sid`` already exists
+        (a prior run crashed mid-collection), replay it into the manager first
+        so the tree is rebuilt to the last complete turn — new turns then
+        append to the same file. The store must still be empty for the sid
+        (it's a fresh Session registration, not a resume of the Session object).
+        """
         if sid in self.store:
             raise ValueError(f"session_id {sid!r} already exists; sids must be unique per agent run")
+        if self._tree_sink is not None and self._tree_sink.file_exists(sid):
+            # Replay before registering: the sink reopens the same file in
+            # append mode, so new turns continue the existing event log.
+            applied = self.manager.replay(sid, self._tree_sink.file_path(sid))
+            logger.info(
+                "[%s] resumed session %s from stream log: %d events replayed",
+                self.log_prefix, sid, applied,
+            )
         self.store[sid] = Session(
             sampling_defaults=dict(sampling_defaults or {}),
             max_context_tokens=int(max_context_tokens or 0),
@@ -1113,6 +1141,10 @@ class BaseAdapter:
         self.store.pop(sid, None)
         self._sid_tools.pop(sid, None)
         self.manager.drop_session(sid)
+        # Flush + close the stream-log handle for this sid. The file persists
+        # (it's the recovery record; trajectories.jsonl is the consumed data).
+        if self._tree_sink is not None:
+            self._tree_sink.close(sid)
 
     # -- shared request pipeline ---------------------------------------------
 

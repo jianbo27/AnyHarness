@@ -46,7 +46,6 @@ from anyharness.adapters.upstream.samplingupstream import (
     _TINKER_STAINLESS_HEADERS,
     _TINKER_JWT_REFRESH_SECS,
     _upstream_session,
-    _poll_future,
     _INITIAL_RETRY_DELAY,
     _MAX_RETRY_DELAY,
     _RETRY_DELAY_RAMP,

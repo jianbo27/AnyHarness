@@ -400,12 +400,23 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
             exit_code = await harness.run(rc)
             logger.info("harness exit_code=%d", exit_code)
 
-        # dump (TreeSink NDJSON) is already per-turn O(1) via record_turn.
-        # export (rebuild from NDJSON → linearize → trajectories.jsonl) is
-        # on-demand, not part of the lifecycle — the user/caller calls it when
-        # they want training data. Here we just close (flush dump + release).
+        # After the run (harness or forward), export the trajectory from the
+        # dump (NDJSON on disk) → linearize → write trajectories.jsonl.
+        # export reads from disk (the dump is the source of truth), not from
+        # the in-memory tree, so it's safe to call before close (which drops
+        # the in-memory tree).
+        from anyharness import Sample
+        from .dump import dump_samples
+        samples = adapter.export(
+            session_id, base_sample=Sample(index=0), reward=0.0
+        )
+        if cfg.upstream_mode in ("messages", "chat", "responses"):
+            from .dump import dump_samples_sft
+            dump_samples_sft(samples, cfg.output_dir, flavor="glm52")
+            dump_samples_sft(samples, cfg.output_dir, flavor="openai_wire")
+        dump_samples(samples, cfg.output_dir)
         await adapter.close(session_id)
-        return []
+        return samples
     finally:
         server.stop()
 

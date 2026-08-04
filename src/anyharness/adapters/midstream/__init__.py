@@ -707,19 +707,34 @@ class BaseAdapter:
         text = ""
         usage_out = 0
         content_blocks: list[dict] = []
-        # Forward the client's own credentials (Authorization / x-api-key /
-        # x-goog-api-key / anthropic-version / anthropic-beta) upstream so the
-        # messages endpoint can authenticate. inbound_auth is captured per-turn
-        # in _run_turn (NOT stashed on self._inbound_auth, which stays {} for
-        # concurrency safety); fall back to the instance attr only when the
-        # caller didn't pass one (mirrors the chat/responses paths at 670/772).
+        # Forward auth upstream: prefer the configured API key
+        # (ANYHARNES_UPSTREAM_API_KEY) so the adapter authenticates to the
+        # upstream with the real credential — the client's Authorization
+        # header may carry a session id (forward mode / SLIME_SESSION_ID
+        # routing), not a real upstream key. When no api_key is configured,
+        # fall back to the client's inbound auth (the original pass-through
+        # behavior for harness mode where claude sends the real key).
         _auth = _resolve_auth(inbound_auth, self._inbound_auth)
+        cfg_api_key = self.config.messages.api_key
+        if cfg_api_key:
+            # Use the configured key; keep non-auth inbound headers
+            # (anthropic-version, anthropic-beta, x-goog-api-key, etc.)
+            # but replace the Authorization with the real key.
+            extra = {k: v for k, v in _auth.items() if k.lower() != "authorization"}
+            upstream_headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {cfg_api_key}",
+                "x-api-key": cfg_api_key,
+                **extra,
+            }
+        else:
+            upstream_headers = {"Content-Type": "application/json", **_auth}
         try:
             async with _upstream_session(self.config.messages.retrieve_timeout) as sess:
                 async with sess.post(
                     f"{upstream}/v1/messages",
                     json=to_wire(fwd_body),
-                    headers={"Content-Type": "application/json", **_auth},
+                    headers=upstream_headers,
                 ) as r:
                     if r.status >= 400:
                         detail = await r.text()

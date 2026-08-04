@@ -71,12 +71,9 @@ def chat_response_to_blocks(response: Any) -> tuple[list[dict], str]:
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if any(b.get("type") == "tool_use" for b in blocks):
-        stop_reason = "tool_use"
-    elif finish in ("length", "max_tokens"):
-        stop_reason = "max_tokens"
-    else:
-        stop_reason = "end_turn"
+    from anyharness.adapters.downstream.common import _synthesize_stop_reason
+    has_tool_use = any(b.get("type") == "tool_use" for b in blocks)
+    stop_reason = _synthesize_stop_reason(has_tool_use, finish in ("length", "max_tokens"))
     blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 

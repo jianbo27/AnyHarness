@@ -111,9 +111,15 @@ def _run_forward(tmp_path, *, turns=2, incremental=True):
                     ) as r:
                         assert r.status == 200, f"turn {i}: {r.status}"
                         await r.json()
-            # Give the incremental dump a moment to flush
+            # Give the dump a moment to flush
             await asyncio.sleep(0.1)
         finally:
+            # export reads from the dump (NDJSON) on disk → linearizes →
+            # writes trajectories.jsonl. Called explicitly, not auto-on-close.
+            from anyharness import Sample
+            from anyharness.dump import dump_samples
+            samples = adapter.export(sid, base_sample=Sample(index=0))
+            dump_samples(samples, str(tmp_path))
             await adapter.close(sid)
             server.stop()
             await up_runner.cleanup()

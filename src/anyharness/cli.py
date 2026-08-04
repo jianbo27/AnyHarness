@@ -400,21 +400,12 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
             exit_code = await harness.run(rc)
             logger.info("harness exit_code=%d", exit_code)
 
-        # Explicit three-step lifecycle (replaces the old finish_session):
-        # export (non-destructive linearize -> Samples, tree stays) -> dump ->
-        # close (stop + release + drop tree + flush stream log). export is a pure
-        # tree read; close is the only async step (waits out in-flight turns).
-        samples = adapter.export(
-            session_id, base_sample=Sample(index=0), reward=0.0
-        )
-        if cfg.upstream_mode in ("messages", "chat", "responses"):
-            from .dump import dump_samples_sft
-
-            dump_samples_sft(samples, cfg.output_dir, flavor="glm52")
-            dump_samples_sft(samples, cfg.output_dir, flavor="openai_wire")
-        dump_samples(samples, cfg.output_dir)
+        # dump (TreeSink NDJSON) is already per-turn O(1) via record_turn.
+        # export (rebuild from NDJSON → linearize → trajectories.jsonl) is
+        # on-demand, not part of the lifecycle — the user/caller calls it when
+        # they want training data. Here we just close (flush dump + release).
         await adapter.close(session_id)
-        return samples
+        return []
     finally:
         server.stop()
 

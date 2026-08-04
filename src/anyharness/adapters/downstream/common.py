@@ -13,6 +13,28 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
+
+def _synthesize_stop_reason(has_tool_use: bool, is_length: bool) -> str:
+    """Synthesize the Anthropic wire stop_reason from internal signals (the
+    REVERSE of _map_stop_reason which goes wire→internal).
+
+    Was inlined as a 4-way if/elif/else in messages.py (_build_reply_parts),
+    common.py (_build_reply_parts_from_blocks), chat.py
+    (chat_response_to_blocks), responses.py (responses_output_to_blocks) —
+    with drift: chat accepted "max_tokens" as a length synonym (the others
+    only checked "length"); responses checked status instead of finish.
+    Unified here so the "what counts as length" predicate is one place.
+
+    * has_tool_use → "tool_use" (highest priority: a tool call is a stop)
+    * is_length → "max_tokens" (budget exhausted)
+    * else → "end_turn" (normal completion)
+    """
+    if has_tool_use:
+        return "tool_use"
+    if is_length:
+        return "max_tokens"
+    return "end_turn"
+
 from aiohttp import web
 
 from anyharness.adapters.wire_model import WireModel, wire_dumps
@@ -542,24 +564,21 @@ def _build_reply_parts_from_blocks(
     if manager_tcs:
         manager_message["tool_calls"] = manager_tcs
     if has_tool_use:
-        stop_reason = "tool_use"
-    elif finish == "length":
-        stop_reason = "max_tokens"
+        stop_reason = _synthesize_stop_reason(True, finish == "length")
     else:
-        stop_reason = "end_turn"
+        stop_reason = _synthesize_stop_reason(False, finish == "length")
     return manager_message, stop_reason
 
 
 async def _sse_stream(request: web.Request, chunks: list[dict]) -> web.StreamResponse:
     """Emit OpenAI-style SSE chunks (data: {json}\\n\\n) + [DONE]."""
-    resp = web.StreamResponse(status=200, headers={
-        "Content-Type": "text/event-stream", "Cache-Control": "no-cache",
-    })
-    await resp.prepare(request)
+    from anyharness.adapters.downstream.sse_renderer import SSEStream
+    sse = SSEStream(request)
+    await sse.prepare()
     for chunk in chunks:
-        await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
-    await resp.write(b"data: [DONE]\n\n")
-    return resp
+        await sse.send_data(chunk)
+    await sse.send_done()
+    return sse.response
 
 
 def _request_session_id(request: web.Request) -> str:

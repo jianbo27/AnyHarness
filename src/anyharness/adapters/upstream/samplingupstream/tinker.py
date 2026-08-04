@@ -28,6 +28,7 @@ from anyharness.trajectory import TurnRecord
 from anyharness.adapters.upstream.chunks import EncodedTextChunk
 from anyharness.adapters.wire_model import to_wire
 from anyharness.adapters.upstream.samplingupstream.core import (
+    _upstream_session,
     SamplingParams,
     SamplingResult,
     _DelegatingSamplingUpstream,
@@ -206,8 +207,8 @@ async def call_tinker_sample(
         seq_id = sid_state.get("seq_id", 0)
         sid_state["seq_id"] = seq_id + 1
 
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
-    async with aiohttp.ClientSession(timeout=timeout) as sess:
+    # session built via _upstream_session
+    async with _upstream_session(cfg.retrieve_timeout) as sess:
         # JWT: adapter-level (shared across sids), fetched on first/stale, guarded
         # by the adapter-level lock so concurrent first-turns don't double-fetch.
         jwt = await _tinker_get_jwt(sess, base, cfg.api_key or "",

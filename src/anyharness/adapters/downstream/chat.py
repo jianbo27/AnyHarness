@@ -16,6 +16,7 @@ from typing import Any
 from aiohttp import web
 
 from anyharness.adapters.downstream.common import ToolMessage, _sse_stream, block_from_dict
+from anyharness.adapters.downstream.tools import parse_tool_args
 from anyharness.adapters.wire_model import WireModel, to_wire
 
 
@@ -58,25 +59,15 @@ def chat_response_to_blocks(response: Any) -> tuple[list[dict], str]:
         fn = getattr(tc, "function", None)
         name = getattr(fn, "name", None) if fn else None
         args = getattr(fn, "arguments", None) if fn else None
-        # litellm emits arguments as a JSON string; the tree stores a dict.
-        if isinstance(args, str):
-            try:
-                args = json.loads(args) if args else {}
-            except (ValueError, TypeError):
-                args = {"_raw": args}
-        if not isinstance(args, dict):
-            args = args if isinstance(args, dict) else {}
+        args = parse_tool_args(args)
         blocks.append({"type": "tool_use", "id": getattr(tc, "id", None) or "", "name": name or "tool", "input": args})
 
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if any(b.get("type") == "tool_use" for b in blocks):
-        stop_reason = "tool_use"
-    elif finish in ("length", "max_tokens"):
-        stop_reason = "max_tokens"
-    else:
-        stop_reason = "end_turn"
+    from anyharness.adapters.downstream.common import _synthesize_stop_reason
+    has_tool_use = any(b.get("type") == "tool_use" for b in blocks)
+    stop_reason = _synthesize_stop_reason(has_tool_use, finish in ("length", "max_tokens"))
     blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 

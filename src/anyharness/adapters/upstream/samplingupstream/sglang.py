@@ -17,6 +17,7 @@ import aiohttp
 
 from anyharness.trajectory import MASK_LOGPROB, TopkLogprobs, TurnRecord
 from anyharness.adapters.upstream.samplingupstream.core import (
+    _upstream_session,
     SamplingParams,
     SamplingResult,
     _DelegatingSamplingUpstream,
@@ -122,13 +123,13 @@ async def call_sglang_generate(
     # session_id is always a real sid now (anon-<uuid> fallback, never "default"),
     # so the routing key always routes — drop the old "!= default" special-case.
     headers = {"X-SMG-Routing-Key": session_id} if session_id else None
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
+    # session built via _upstream_session
     # output top-k logprobs: ANYHARNES_LOGPROBS_OUTPUT_TOPK=N requests the top-N
     # alternative tokens per output position from sglang (output_top_logprobs in
     # meta_info). Read from the unified config (was SLIME_TOP_LOGPROBS).
     top_logprobs_num = cfg.capture_output_topk
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
+        async with _upstream_session(cfg.retrieve_timeout) as sess, sess.post(
             f"{sglang_url}/generate",
             json={
                 "rid": rid,

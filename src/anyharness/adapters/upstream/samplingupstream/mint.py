@@ -25,6 +25,7 @@ from anyharness.trajectory import TurnRecord
 from anyharness.adapters.upstream.chunks import EncodedTextChunk
 from anyharness.adapters.wire_model import to_wire
 from anyharness.adapters.upstream.samplingupstream.core import (
+    _upstream_session,
     SamplingParams,
     SamplingResult,
     _DelegatingSamplingUpstream,
@@ -167,9 +168,9 @@ async def call_mint_sample(
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
         headers["x-api-key"] = api_key
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=cfg.retrieve_timeout)
+    # session built via _upstream_session
 
-    async with aiohttp.ClientSession(timeout=timeout) as sess:
+    async with _upstream_session(cfg.retrieve_timeout) as sess:
         # create_session + create_sampling_session run only on first turn; cached
         # per sid afterwards (the upstream sampling session is per-sid).
         ssid = await _mint_get_session(sess, base, api_key, adapter._mint_state, sid_state)

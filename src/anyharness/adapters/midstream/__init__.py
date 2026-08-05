@@ -132,7 +132,6 @@ class Reply(BaseModel):
 from anyharness.adapters.midstream.tokenizer import (
     AdapterTokenizer,
     _VISION_PLACEHOLDER_TOKENS,
-    _family,
     _render_token_ids,
     _render_prompt_chunks,
 )
@@ -429,11 +428,10 @@ class BaseAdapter:
         # finish_session. CLI passes None (it does its own dump). Mirrors the
         # debug_callback's try/except + logger.exception guard (see _fire_export_callback).
         self.export_callback: Callable[[str, list], None] | None = export_callback
-        # dump_dir: where export() writes trajectories.jsonl at close time.
-        # dump (TreeSink NDJSON) is per-turn O(1) via record_turn → sink.on_turn;
-        # export (full linearization + trajectories.jsonl) is called once at close.
-        # These are the only two persistence concepts — no per-turn export.
-        self._dump_dir = dump_dir
+        # dump_dir ctor param is accepted for signature compat but unused —
+        # export() resolves its output dir from the persistence layer's
+        # stream_dir, not from this field. Kept (not stored) so callers don't
+        # break; previously self._dump_dir was stored but never read.
         # Per-sid upstream-protocol state lives in self._registry (mint/tinker
         # slices + their locks); the adapter-level config (model_id/base_model/
         # JWT + their locks) is set in _build_upstream only for mint/tinker.
@@ -466,7 +464,6 @@ class BaseAdapter:
             mc = self.config.mint
             self._mint_state = {"model_id": mc.model_id or "",
                                 "base_model": mc.base_model or ""}
-            self._mint_lock = asyncio.Lock()  # guards per-sid dict growth (unused now)
             return MintUpstream(self)
         if mode == "tinker-slash-asample":
             # Adapter-level: model_id/base_model (read-only) + JWT (api-key-scoped,
@@ -475,7 +472,6 @@ class BaseAdapter:
             tc = self.config.tinker
             self._tinker_state = {"model_id": tc.model_id or "",
                                   "base_model": tc.base_model or tc.model_id or ""}
-            self._tinker_lock = asyncio.Lock()
             # Adapter-level lock guarding the JWT fetch (api-key-scoped, shared
             # across sids) against a concurrent first-turn race.
             self._tinker_jwt_lock = asyncio.Lock()

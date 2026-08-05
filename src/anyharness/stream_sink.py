@@ -318,9 +318,5 @@ class TreeSink:
                 os.fsync(h.fileno())
             h.close()
 
-    def close_all(self) -> None:
-        for sid in list(self._handles):
-            self.close(sid)
-
 
 __all__ = ["TreeSink", "path_of", "encode_path", "decode_path", "tools_signature"]

@@ -40,15 +40,14 @@ def _node_chain_to_sharegpt(root: Any) -> list[dict]:
     hub-shape dict (role + content + reasoning_content? + thinking_signature?
     + tool_calls?).
     """
-    # collect the root-to-first-leaf chain
-    chain: list[Any] = []
-    node = root
-    while node is not None:
-        chain.append(node)
-        node = node.children[0] if node.children else None
-    # the root is a dummy (message=None); skip it
+    from anyharness.trajectory_dumper import iter_leaf_chains
+    # first-leaf chain (leftmost root→leaf, dummy root already excluded).
+    chains = list(iter_leaf_chains(root, policy="first"))
+    if not chains:
+        return []
+    chain = chains[0]
     turns: list[dict] = []
-    for node in chain[1:]:
+    for node in chain:
         msg = node.message
         if not isinstance(msg, dict):
             continue

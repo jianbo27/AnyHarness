@@ -77,20 +77,44 @@ class Harness(abc.ABC):
     async def _run_subprocess(
         self, cmd: str, *, env: dict[str, str], workdir: str, timeout: float,
     ) -> tuple[int, str]:
-        """Spawn ``bash -c <cmd>`` with env+workdir, await within timeout.
+        """Spawn the agent CLI with env+workdir, await within timeout.
+
+        On POSIX this is ``bash -c <cmd>`` (a real shell, so ``build_command``'s
+        shell-quoting is honored and shell features work). On Windows we skip the
+        shell: ``bash`` on a Windows host with WSL installed resolves to WSL's
+        ``bash.exe`` (a Linux process with its own env namespace + loopback), so
+        the harness's ``ANTHROPIC_*`` env never reaches claude and requests bypass
+        the adapter. Instead we ``shlex.split`` the already-quoted command string
+        into an argv and ``create_subprocess_exec`` the CLI directly — the
+        harnesses' ``build_command`` output is plain ``bin + flags + quoted args``
+        (no pipes/redirects), so the split is lossless and the Windows-native CLI
+        inherits the env and shares the host loopback with the adapter.
 
         Returns (exit_code, stdout_text). On timeout the process is killed and
         exit_code is -1. Mirrors the former LocalSandbox.exec shape.
         """
         import os
+        import shlex
         full_env = {**os.environ, **env}
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", cmd,
-            cwd=workdir,
-            env=full_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
+        if os.name == "nt":
+            argv = shlex.split(cmd, posix=True)
+            if not argv:
+                return -1, ""
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=workdir,
+                env=full_env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                "bash", "-c", cmd,
+                cwd=workdir,
+                env=full_env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:

@@ -14,20 +14,39 @@ created/mutated, so the tree can be rebuilt to any completed turn via
 Design — event-sourcing, path-addressed:
 
 * One file per session. Each line is one JSON event with a ``type``.
-* Events address nodes by **path** — the list of sibling indices from the
-  dummy root (``[0,1,0]`` = root.children[0].children[1].children[0]; the root
-  is ``[]``). Stateless: no id field on :class:`MessageNode`, no id->node map
-  to keep consistent across a crash.
-* Three event types cover every ``record_turn`` side effect (find_mount_point
-  is read-only; merge + mount + leaf are the writes):
+* Events address nodes by **path** — the sibling indices from the dummy root
+  (``[0,1,0]`` = root.children[0].children[1].children[0]; the root is
+  ``[]``). Stateless: no id field on :class:`MessageNode`, no id->node map to
+  keep consistent across a crash.
+* **Path encoding** — a path is a list of sibling indices, but the tree is
+  almost always a single chain (no forks: every index is 0). Writing that as
+  ``[0,0,0,0,0]`` is a unary depth count wasting bytes and clarity, so a
+  linear chain is stored as ``depth: <n>`` (one int = the path length). A
+  forked path — any sibling index > 0 — is stored as the full ``path`` list,
+  since a single int can't encode a branching sequence without a
+  collision-prone or integer-overflowing bijection (Gödel primes balloon
+  exponentially; depth 11 is already a 12-digit int). Replay reads whichever
+  field is present, so old ``path``-only files replay unchanged.
+* **Tools dedup** — the tool schema (``metadata.tools``) is identical every
+  turn of a session (tools don't change mid-session), but the naive form wrote
+  the full multi-KB schema into every turn event (~80% of file size). The
+  schema is written once as a ``tools`` event right after ``session``; each
+  turn's ``metadata`` carries only ``tools_ref`` (the session id) and replay
+  reattaches the schema from the ``tools`` event. Old files that inline
+  ``metadata.tools`` on every turn replay unchanged (the first inline is
+  cached, later inlines overwrite the cache — a no-op when they agree).
+* Four event types cover every ``record_turn`` side effect (find_mount_point
+  is read-only; merge + mount + leaf are the writes) plus the ``tools`` dedup
+  event:
 
   .. code-block:: jsonl
 
      {"type":"session","sid":"abc","fork_threshold":1024}
-     {"type":"mount","path":[0],"role":"user","message":{...}}
-     {"type":"turn","path":[0,0],"role":"assistant","message":{...},
+     {"type":"tools","sid":"abc","tools":[{...full schema...}]}
+     {"type":"mount","depth":1,"role":"user","message":{...}}
+     {"type":"turn","depth":2,"role":"assistant","message":{...},
                  "turn_index":1,"turn":{...},"metadata":{...}}
-     {"type":"merge_rewrite","path":[0,0],"abandoned_turn_index":1,
+     {"type":"merge_rewrite","path":[0,1,0],"abandoned_turn_index":1,
                  "abandoned_response_tokens":42,"new_message":{...}}
 
 * Crash safety: each line is flushed (+ optional fsync). A half-written last
@@ -72,6 +91,49 @@ def path_of(node: "MessageNode") -> list[int]:
     return path
 
 
+def encode_path(path: list[int]) -> dict[str, Any]:
+    """Serialize a path compactly for a stream event.
+
+    A pure linear chain (every index 0, the common case) collapses to
+    ``{"depth": n}`` — one int, the path length. Any fork (an index > 0)
+    can't be losslessly folded into a single int without an
+    exponential/overflowing bijection, so it stays as ``{"path": [...]}``.
+
+    Either field is absent → root (``[]``). :func:`decode_path` reads
+    whichever field is present, so legacy ``path``-only events decode too.
+    """
+    if not path:
+        return {}
+    if all(idx == 0 for idx in path):
+        return {"depth": len(path)}
+    return {"path": list(path)}
+
+
+def decode_path(ev: dict[str, Any]) -> list[int]:
+    """Inverse of :func:`encode_path`. ``depth`` → ``[0]*n``; ``path`` → list.
+
+    Accepts legacy events (``path`` only) and new ones (``depth`` for linear
+    chains, ``path`` for forks). Missing both → ``[]`` (the root).
+    """
+    if "depth" in ev:
+        return [0] * int(ev["depth"])
+    if "path" in ev:
+        return list(ev["path"])
+    return []
+
+
+def tools_signature(tools: Any) -> str:
+    """A stable hash of a tools schema for the ``tools_ref`` dedup key.
+
+    The key only needs to be unique within a session file (replay resolves
+    ``tools_ref`` against that file's own ``tools`` events), so a truncated
+    sha1 of the canonical JSON is plenty. Never used across files.
+    """
+    import hashlib
+    canon = json.dumps(tools, ensure_ascii=False, sort_keys=True)
+    return "t_" + hashlib.sha1(canon.encode("utf-8")).hexdigest()[:16]
+
+
 class TreeSink:
     """Append-only per-session NDJSON log of tree mutations.
 
@@ -87,6 +149,12 @@ class TreeSink:
         self._dir.mkdir(parents=True, exist_ok=True)
         self._fsync = fsync
         self._handles: dict[str, Any] = {}  # sid -> open text append handle
+        # Tools-schema dedup: per sid, the signature of the schema already
+        # written as a ``tools`` event (so the same schema is emitted once, not
+        # inlined into every turn). None means "no tools event emitted yet for
+        # this sid" — the first turn carrying tools writes it; later turns just
+        # reference it via ``tools_ref``. Replay rebuilds this mapping from disk.
+        self._tools_sig: dict[str, str | None] = {}
 
     # -- file handle management ----------------------------------------------
 
@@ -130,7 +198,27 @@ class TreeSink:
 
     def on_session(self, sid: str, fork_threshold: int) -> None:
         """The first event for a session (the implicit dummy root)."""
+        self._tools_sig[sid] = None  # no tools event emitted yet this session
         self._emit(sid, {"type": "session", "sid": sid, "fork_threshold": fork_threshold})
+
+    def _emit_tools_once(self, sid: str, tools: Any) -> str | None:
+        """Write a ``tools`` event once per (sid, tools signature).
+
+        The tool schema is identical across a session's turns, so inlining it
+        into every turn event is ~80% wasted bytes. The first turn carrying
+        tools emits a ``tools`` event; the signature is memoized so subsequent
+        turns (same signature) emit nothing and just carry ``tools_ref``. A
+        *changed* signature (tools mutated mid-session, rare) emits a second
+        ``tools`` event and the ref points at the new one. Returns the ref key
+        to store on the turn event, or None when tools is absent.
+        """
+        if not tools:
+            return None
+        sig = tools_signature(tools)
+        if self._tools_sig.get(sid) != sig:
+            self._emit(sid, {"type": "tools", "sid": sid, "ref": sig, "tools": to_wire(tools)})
+            self._tools_sig[sid] = sig
+        return sig
 
     def on_turn(
         self,
@@ -153,12 +241,16 @@ class TreeSink:
         then the ``mount`` events, then the ``turn`` event. Replay applies
         them in this order so paths stay valid (merge is in-place; mounts
         extend under it).
+
+        Paths use :func:`encode_path` (linear chain → ``depth``, fork →
+        ``path``); the tool schema is deduped via :meth:`_emit_tools_once`
+        (one ``tools`` event, turns carry ``tools_ref``).
         """
         if rewritten is not None:
             mr = rewritten.metadata.get("merged_rewrite")
             self._emit(sid, {
                 "type": "merge_rewrite",
-                "path": path_of(rewritten),
+                **encode_path(path_of(rewritten)),
                 "abandoned_turn_index": mr.get("abandoned_turn_index") if mr else None,
                 "abandoned_response_tokens": mr.get("abandoned_response_tokens") if mr else None,
                 "new_message": to_wire(rewritten.message),
@@ -166,22 +258,28 @@ class TreeSink:
         for node in mounted:
             self._emit(sid, {
                 "type": "mount",
-                "path": path_of(node),
+                **encode_path(path_of(node)),
                 "role": node.role,
                 "message": to_wire(node.message),
             })
+        # Tools dedup: emit the schema once, then reference it from the turn.
+        md = dict(leaf.metadata) if leaf.metadata else {}
+        tools = md.pop("tools", None)
+        tools_ref = self._emit_tools_once(sid, tools)
+        if tools_ref is not None:
+            md["tools_ref"] = tools_ref
         # The leaf carries the TurnRecord. model_dump() yields the 5 declared
         # fields; the `sequence` property re-derives on replay. metadata is
-        # the per-turn metadata (sid/tools); the message is the assistant
+        # the per-turn metadata (sid + tools_ref); the message is the assistant
         # manager_message (may carry tool_calls as WireModels -> to_wire).
         self._emit(sid, {
             "type": "turn",
-            "path": path_of(leaf),
+            **encode_path(path_of(leaf)),
             "role": leaf.role,
             "message": to_wire(leaf.message),
             "turn_index": leaf.turn_index,
             "turn": leaf.turn.model_dump() if leaf.turn is not None else None,
-            "metadata": to_wire(dict(leaf.metadata)) if leaf.metadata else {},
+            "metadata": to_wire(md) if md else {},
         })
 
     # -- close ---------------------------------------------------------------
@@ -200,4 +298,4 @@ class TreeSink:
             self.close(sid)
 
 
-__all__ = ["TreeSink", "path_of"]
+__all__ = ["TreeSink", "path_of", "encode_path", "decode_path", "tools_signature"]

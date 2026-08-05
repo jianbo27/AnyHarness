@@ -252,3 +252,205 @@ def test_resume_appends_to_existing_stream(tmp_path):
     types = [__import__("json").loads(l)["type"] for l in lines]
     assert types.count("turn") == 3  # 3 turns recorded total
     assert types[0] == "session"  # session header preserved (not re-emitted)
+
+
+# --------------------------------------------------------------------------- #
+# 6. tools dedup: the tool schema is written once, turns carry tools_ref
+# --------------------------------------------------------------------------- #
+
+_TOOLS = [{"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}}]
+
+
+def _two_turn_run_with_tools(mgr, sid="s"):
+    """Like _two_turn_run but each turn's metadata carries the tools schema."""
+    mgr.record_turn(
+        sid, turn=_turn([1, 2], [10, 11]),
+        prompt_messages=[_user("hi")], response_message=_asst("hello"),
+        metadata={"sid": sid, "tools": _TOOLS},
+    )
+    mgr.record_turn(
+        sid, turn=_turn([1, 2, 10, 11, 3], [20]),
+        prompt_messages=[_user("hi"), _asst("hello"), _user("more")],
+        response_message=_asst("yes"),
+        metadata={"sid": sid, "tools": _TOOLS},
+    )
+
+
+def test_tools_schema_deduped_to_one_event(tmp_path):
+    """The tool schema is identical every turn, so it's written once as a
+    ``tools`` event; each turn carries only ``tools_ref`` (not the full schema)."""
+    sink = TreeSink(tmp_path)
+    mgr = TrajectoryManager(sink=sink)
+    _two_turn_run_with_tools(mgr, sid="s")
+    import json as _json
+    lines = (tmp_path / "s.stream.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    evs = [_json.loads(l) for l in lines]
+
+    # exactly one tools event (emitted lazily from the first on_turn that
+    # carries tools, so it sits among that turn's mount/turn events — not
+    # necessarily right after the session header).
+    tools_evts = [e for e in evs if e["type"] == "tools"]
+    assert len(tools_evts) == 1
+    assert tools_evts[0]["tools"] == _TOOLS
+    assert evs[0]["type"] == "session"  # header first
+
+    # no turn event inlines the full schema; every turn carries the ref
+    turns = [e for e in evs if e["type"] == "turn"]
+    assert len(turns) == 2
+    assert all("tools" not in (e.get("metadata") or {}) for e in turns)
+    refs = {e["metadata"]["tools_ref"] for e in turns}
+    assert len(refs) == 1  # same ref across both turns
+    assert refs.pop() == tools_evts[0]["ref"]
+
+
+def test_tools_ref_reattached_on_replay(tmp_path):
+    """Replay resolves ``tools_ref`` back to the full schema on the rebuilt
+    tree's assistant leaves (the dedup is transparent to downstream code)."""
+    sink = TreeSink(tmp_path)
+    mgr = TrajectoryManager(sink=sink)
+    _two_turn_run_with_tools(mgr, sid="s")
+    base = Sample(index=0)
+    live = mgr.get_trajectory("s", base_sample=base)
+
+    replayed = TrajectoryManager()
+    replayed.replay("s", tmp_path / "s.stream.jsonl")
+    # inspect the rebuilt tree BEFORE get_trajectory (which consumes the sid)
+    root = replayed._trees["s"]
+
+    def leaves(n):
+        if not n.children:
+            yield n
+        for c in n.children:
+            yield from leaves(c)
+
+    asst_leaves = [l for l in leaves(root) if l.role == "assistant"]
+    assert all(l.metadata.get("tools") == _TOOLS for l in asst_leaves)
+    assert all("tools_ref" not in l.metadata for l in asst_leaves)
+
+    replay = replayed.get_trajectory("s", base_sample=base)
+    # token-level parity (the dedup path must match the live in-memory path)
+    assert _sample_records(replay) == _sample_records(live)
+
+    def leaves(n):
+        if not n.children:
+            yield n
+        for c in n.children:
+            yield from leaves(c)
+
+    asst_leaves = [l for l in leaves(root) if l.role == "assistant"]
+    assert all(l.metadata.get("tools") == _TOOLS for l in asst_leaves)
+    assert all("tools_ref" not in l.metadata for l in asst_leaves)
+
+
+# --------------------------------------------------------------------------- #
+# 7. path encoding: linear -> depth, fork -> path; decode round-trips both
+# --------------------------------------------------------------------------- #
+
+def test_path_encoding_linear_collapses_to_depth():
+    """A pure linear chain (all sibling idx 0) stores ``depth`` not a list."""
+    from anyharness.stream_sink import encode_path, decode_path
+    assert encode_path([]) == {}
+    assert encode_path([0, 0, 0]) == {"depth": 3}
+    assert decode_path({"depth": 3}) == [0, 0, 0]
+    assert decode_path({}) == []
+
+
+def test_path_encoding_fork_keeps_list():
+    """A forked path (any sibling idx > 0) can't collapse to one int; it stays
+    a list, and decodes back exactly."""
+    from anyharness.stream_sink import encode_path, decode_path
+    p = [0, 1, 0]
+    assert encode_path(p) == {"path": [0, 1, 0]}
+    assert decode_path({"path": [0, 1, 0]}) == [0, 1, 0]
+
+
+def test_forked_tree_round_trips_through_stream(tmp_path):
+    """A forked tree (sibling index > 0) survives the stream: ``path`` form is
+    written, replay rebuilds the branching structure, both leaves are present."""
+    import json as _json
+    p = tmp_path / "fk.stream.jsonl"
+    # root -> [0]user -> [0]asst(t1) -> [0]user -> [0]asst(t2)
+    #                              -> [1]user -> [0]asst(t2b)   <- fork (sibling 1)
+    events = [
+        {"type": "session", "sid": "fk", "fork_threshold": 64},
+        {"type": "mount", "path": [0], "role": "user", "message": _user("u1")},
+        {"type": "turn", "path": [0, 0], "role": "assistant", "message": _asst("a1"),
+         "turn_index": 1, "turn": _turn([], [1]).model_dump(), "metadata": {"sid": "fk"}},
+        {"type": "mount", "path": [0, 0, 0], "role": "user", "message": _user("u2")},
+        {"type": "turn", "path": [0, 0, 0, 0], "role": "assistant", "message": _asst("a2"),
+         "turn_index": 2, "turn": _turn([], [2]).model_dump(), "metadata": {"sid": "fk"}},
+        {"type": "mount", "path": [0, 0, 1], "role": "user", "message": _user("u2b")},
+        {"type": "turn", "path": [0, 0, 1, 0], "role": "assistant", "message": _asst("a2b"),
+         "turn_index": 3, "turn": _turn([], [3]).model_dump(), "metadata": {"sid": "fk"}},
+    ]
+    p.write_text("".join(_json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    m = TrajectoryManager(fork_threshold_tokens=1024)
+    n = m.replay("fk", p)
+    assert n == len(events)
+    root = m._trees["fk"]
+    # node [0,0] (turn 1) must have 2 children -> the fork is real
+    turn1 = root.children[0].children[0]
+    assert len(turn1.children) == 2
+    # both assistant leaves are distinct turns
+    asst_turns = sorted(
+        c.turn_index for c in turn1.children for c in c.children
+        if c.role == "assistant" and c.turn is not None
+    )
+    assert asst_turns == [2, 3]
+
+
+# --------------------------------------------------------------------------- #
+# 8. backward compat: legacy (path-list + inline-tools) files still replay
+# --------------------------------------------------------------------------- #
+
+def test_legacy_path_and_inline_tools_replay(tmp_path):
+    """A stream file written by the old format (``path`` as a list on every
+    event, ``metadata.tools`` inlined on every turn, no ``tools`` event) must
+    replay unchanged — the decoder accepts ``path``-only events and the first
+    inlined tools seeds the cache for any later ref."""
+    import json as _json
+    p = tmp_path / "legacy.stream.jsonl"
+    events = [
+        {"type": "session", "sid": "old", "fork_threshold": 64},
+        {"type": "turn", "path": [0], "role": "assistant", "message": _asst("a1"),
+         "turn_index": 1, "turn": _turn([], [1]).model_dump(),
+         "metadata": {"sid": "old", "tools": _TOOLS}},
+        {"type": "turn", "path": [0, 0], "role": "assistant", "message": _asst("a2"),
+         "turn_index": 2, "turn": _turn([], [2]).model_dump(),
+         "metadata": {"sid": "old", "tools": _TOOLS}},
+    ]
+    p.write_text("".join(_json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    m = TrajectoryManager(fork_threshold_tokens=1024)
+    n = m.replay("old", p)
+    assert n == len(events)
+    root = m._trees["old"]
+
+    def leaves(n):
+        if not n.children:
+            yield n
+        for c in n.children:
+            yield from leaves(c)
+
+    asst = [l for l in leaves(root) if l.role == "assistant"]
+    assert all(l.metadata.get("tools") == _TOOLS for l in asst)
+
+
+def test_unresolved_tools_ref_does_not_crash(tmp_path):
+    """A turn referencing a ``tools_ref`` whose ``tools`` event is missing
+    (corrupt/partial file) yields ``tools=None`` rather than raising."""
+    import json as _json
+    p = tmp_path / "dangling.stream.jsonl"
+    events = [
+        {"type": "session", "sid": "d", "fork_threshold": 64},
+        {"type": "turn", "depth": 1, "role": "assistant", "message": _asst("a1"),
+         "turn_index": 1, "turn": _turn([], [1]).model_dump(),
+         "metadata": {"sid": "d", "tools_ref": "t_never_emitted"}},
+    ]
+    p.write_text("".join(_json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    m = TrajectoryManager(fork_threshold_tokens=1024)
+    m.replay("d", p)  # must not raise
+    root = m._trees["d"]
+    assert root.children[0].metadata.get("tools") is None
+

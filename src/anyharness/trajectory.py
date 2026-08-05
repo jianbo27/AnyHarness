@@ -414,6 +414,10 @@ class TrajectoryManager:
         self._fork_threshold: int = 1024 if fork_threshold_tokens is None else fork_threshold_tokens
         self._trees: dict[str, MessageNode] = {}
         self._turn_count: dict[str, int] = {}
+        # Tools-schema dedup cache used by replay: ref -> full schema, populated
+        # from ``tools`` events as they're applied, so a turn event carrying
+        # only ``tools_ref`` can be reattached to its full ``metadata.tools``.
+        self._tools_ref: dict[str, Any] = {}
         # Optional streaming-storage observer: when set, record_turn appends an
         # NDJSON event batch per turn to <stream_dir>/<sid>.stream.jsonl so the
         # tree can be rebuilt (replay) after a crash. None = in-memory only
@@ -610,17 +614,42 @@ class TrajectoryManager:
             self._trees.setdefault(sid, MessageNode())
             self._turn_count.setdefault(sid, 0)
             return
+        # Tools dedup event: cache the full schema under its ref key so later
+        # turn events carrying only ``tools_ref`` can reattach ``metadata.tools``.
+        # Legacy files inline ``metadata.tools`` per turn (no ``tools`` event);
+        # those still work — the first turn's inline schema seeds the cache and
+        # later inlines just overwrite it (a no-op when they agree).
+        if etype == "tools":
+            ref = ev.get("ref")
+            if ref is not None:
+                self._tools_ref[ref] = ev.get("tools")
+            return
+        # Paths are ``depth`` (linear chain) or ``path`` (fork); decode_path
+        # accepts both and legacy ``path``-only events. Falling back to a bare
+        # ``path`` key would break on new linear events (no ``path`` field).
+        from anyharness.stream_sink import decode_path, tools_signature
         root = self._trees.setdefault(sid, MessageNode())
         self._turn_count.setdefault(sid, 0)
         if etype == "mount":
-            parent = self._walk_path(root, ev["path"][:-1])
+            parent = self._walk_path(root, decode_path(ev)[:-1])
             parent.add_child(MessageNode(role=ev.get("role"), message=self._rehydrate_message(ev.get("message"))))
         elif etype == "turn":
-            parent = self._walk_path(root, ev["path"][:-1])
+            parent = self._walk_path(root, decode_path(ev)[:-1])
+            md = dict(ev.get("metadata") or {})
+            # Reattach the full tools schema: a new turn carries ``tools_ref``
+            # (the dedup key) instead of the multi-KB schema; resolve it from
+            # the cached ``tools`` event. A legacy turn inlining ``tools``
+            # (no ref) keeps it as-is, and also seeds the cache for any later
+            # ref-bearing turn in a mixed file.
+            if "tools" in md:
+                self._tools_ref.setdefault(tools_signature(md["tools"]), md["tools"])
+            ref = md.pop("tools_ref", None)
+            if ref is not None:
+                md["tools"] = self._tools_ref.get(ref)
             asst = MessageNode(
                 role=ev.get("role", "assistant"),
                 message=self._rehydrate_message(ev.get("message")),
-                metadata=dict(ev.get("metadata") or {}),
+                metadata=md,
             )
             td = ev.get("turn")
             asst.turn = TurnRecord.model_validate(td) if td is not None else None
@@ -629,7 +658,7 @@ class TrajectoryManager:
             if asst.turn_index is not None and asst.turn_index > self._turn_count.get(sid, 0):
                 self._turn_count[sid] = asst.turn_index
         elif etype == "merge_rewrite":
-            node = self._walk_path(root, ev["path"])
+            node = self._walk_path(root, decode_path(ev))
             node.metadata["merged_rewrite"] = {
                 "abandoned_turn_index": ev.get("abandoned_turn_index"),
                 "abandoned_response_tokens": ev.get("abandoned_response_tokens"),

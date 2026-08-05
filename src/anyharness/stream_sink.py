@@ -11,13 +11,16 @@ to ``<stream_dir>/<sid>.stream.jsonl`` describing the nodes that turn
 created/mutated, so the tree can be rebuilt to any completed turn via
 :meth:`~TrajectoryManager.replay`.
 
-Design — event-sourcing, path-addressed:
+Design — event-sourcing, path-addressed (+ node ids):
 
 * One file per session. Each line is one JSON event with a ``type``.
 * Events address nodes by **path** — the sibling indices from the dummy root
   (``[0,1,0]`` = root.children[0].children[1].children[0]; the root is
-  ``[]``). Stateless: no id field on :class:`MessageNode`, no id->node map to
-  keep consistent across a crash.
+  ``[]``). The path is the primary replay address (absolute coordinate,
+  self-contained across a crash). Each event ALSO carries a stable
+  ``node_id``/``parent_id`` pair (relative coordinate) for direct node
+  reference — replay prefers id (O(1) lookup) and falls back to path when the
+  id is absent (legacy files) or dangling (a corrupt tail dropped the parent).
 * **Path encoding** — a path is a list of sibling indices, but the tree is
   almost always a single chain (no forks: every index is 0). Writing that as
   ``[0,0,0,0,0]`` is a unary depth count wasting bytes and clarity, so a
@@ -231,13 +234,11 @@ class TreeSink:
         "not present" and falls back to path/depth. Parent id is ``0`` for
         root's direct children (root itself is id 0).
         """
-        nid = getattr(node, "node_id", None)
+        nid = node.node_id
         if nid is None:
             return {}
-        pid = getattr(node.parent, "node_id", None) if node.parent is not None else 0
-        out: dict[str, int] = {"node_id": nid}
-        out["parent_id"] = pid if pid is not None else 0
-        return out
+        pid = node.parent.node_id if node.parent is not None else 0
+        return {"node_id": nid, "parent_id": pid}
 
     def on_turn(
         self,
@@ -312,6 +313,10 @@ class TreeSink:
     def close(self, sid: str) -> None:
         """Flush + close the handle for ``sid`` (the file persists)."""
         h = self._handles.pop(sid, None)
+        # Drop the tools-dedup signature for this sid too — it's per-session
+        # state, so holding it past close leaks one entry per recycled sid on
+        # a long-lived adapter.
+        self._tools_sig.pop(sid, None)
         if h is not None:
             h.flush()
             if self._fsync:

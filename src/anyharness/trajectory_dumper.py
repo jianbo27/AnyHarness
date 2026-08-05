@@ -36,8 +36,10 @@ def iter_leaf_chains(root: "MessageNode", *, policy: str) -> Iterator[list["Mess
     replay-mismatch dead-ends). The chain excludes the dummy root itself
     (it carries no message).
 
-    This is the shared leaf-walk the three dump formats build on; the per-format
-    code only implements the record-builder over each yielded chain.
+    ``first`` follows the leftmost child chain (``node.children[0]``) rather
+    than ``root.leaves()`` — that keeps the walker duck-typed (callers like
+    the ShareGPT path pass a minimal node-like object that has ``children``
+    but not the full :class:`MessageNode` API).
     """
     if policy == "first":
         # leftmost chain: root -> root.children[0] -> ... -> leaf (no siblings)

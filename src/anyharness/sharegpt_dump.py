@@ -24,6 +24,8 @@ import json
 from pathlib import Path
 from typing import Any, Iterator
 
+from .trajectory_dumper import iter_leaf_chains
+
 # Block delimiters the model sees in a real agent transcript (plain strings so
 # the ShareGPT content carries the exact markers a trainer/SFT loop expects).
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
@@ -40,7 +42,6 @@ def _node_chain_to_sharegpt(root: Any) -> list[dict]:
     hub-shape dict (role + content + reasoning_content? + thinking_signature?
     + tool_calls?).
     """
-    from anyharness.trajectory_dumper import iter_leaf_chains
     # first-leaf chain (leftmost root→leaf, dummy root already excluded).
     chains = list(iter_leaf_chains(root, policy="first"))
     if not chains:

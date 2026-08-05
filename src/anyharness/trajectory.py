@@ -17,6 +17,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from .types import Sample
+# trajectory_dumper imports trajectory only under TYPE_CHECKING, so this is a
+# clean one-way runtime edge (no cycle); hoisting it here avoids an inline
+# import on the per-sid linearize hot path (peek_trajectory).
+from .trajectory_dumper import iter_leaf_chains
 
 if TYPE_CHECKING:
     # Avoid a runtime cycle: stream_sink imports trajectory only for types.
@@ -535,7 +539,6 @@ class TrajectoryManager:
         if root is None:
             return []
 
-        from anyharness.trajectory_dumper import iter_leaf_chains
         samples: list[Sample] = []
         # Call-local seen set: the first leaf to reach a shared generated node
         # trains it, later siblings re-emit it as loss_mask=0 context. Lives in
@@ -581,12 +584,19 @@ class TrajectoryManager:
         )
         self._trees.pop(sid, None)
         self._turn_count.pop(sid, None)
+        # Drop the per-sid id/counter state so a long-lived manager that
+        # opens+closes sessions doesn't accumulate one entry per sid — the
+        # replay id->node map especially holds a whole rebuilt tree per sid.
+        self._next_id.pop(sid, None)
+        self._replay_id2node.pop(sid, None)
         return samples
 
 
     def drop_session(self, sid: str) -> None:
         self._trees.pop(sid, None)
         self._turn_count.pop(sid, None)
+        self._next_id.pop(sid, None)
+        self._replay_id2node.pop(sid, None)
 
     # -------------------- streaming recovery -------------------------------
 
@@ -673,6 +683,8 @@ class TrajectoryManager:
         # Paths are ``depth`` (linear chain) or ``path`` (fork); decode_path
         # accepts both and legacy ``path``-only events. Falling back to a bare
         # ``path`` key would break on new linear events (no ``path`` field).
+        # Inline import: stream_sink → wire_model → adapters → midstream →
+        # trajectory is a real runtime cycle, so this can't be a module-top import.
         from anyharness.stream_sink import decode_path, tools_signature
         root = self._trees.setdefault(sid, MessageNode())
         self._turn_count.setdefault(sid, 0)

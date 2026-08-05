@@ -188,6 +188,7 @@ class MessageNode:
         message: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         parent: MessageNode | None = None,
+        node_id: int | None = None,
     ) -> None:
         self.role = role
         self.message = message
@@ -199,6 +200,14 @@ class MessageNode:
         # Shared by sibling leaf paths; the first to reach it trains on it, the rest
         # re-emit it as loss_mask=0 context -- so each response is trained exactly once.
         self.response_trained: bool = False
+        # Stable per-session node id (root = 0). Assigned at creation by the
+        # manager's monotonic counter so every node has an identity that survives
+        # serialization (unlike the in-memory parent/child pointers). Written to
+        # the stream log alongside path/depth as ``node_id`` + ``parent_id`` so
+        # downstream tooling can reference nodes directly (audit, cross-sample
+        # subtree sharing, future beam-search branches). None only on a node
+        # built outside the manager (tests); the sink treats None as "absent".
+        self.node_id: int | None = node_id
 
     @property
     def is_root(self) -> bool:
@@ -414,6 +423,21 @@ class TrajectoryManager:
         self._fork_threshold: int = 1024 if fork_threshold_tokens is None else fork_threshold_tokens
         self._trees: dict[str, MessageNode] = {}
         self._turn_count: dict[str, int] = {}
+        # Tools-schema dedup cache used by replay: ref -> full schema, populated
+        # from ``tools`` events as they're applied, so a turn event carrying
+        # only ``tools_ref`` can be reattached to its full ``metadata.tools``.
+        self._tools_ref: dict[str, Any] = {}
+        # Per-sid monotonic node-id counter (root=0, then 1,2,...). The id is
+        # assigned at node creation and written to the stream log as
+        # ``node_id``/``parent_id`` so nodes can be referenced directly across
+        # serialization. Replayed sessions rebuild a temporary id->node map
+        # (``_replay_id2node``) instead of re-issuing ids, so a replayed tree's
+        # ids match what's on disk.
+        self._next_id: dict[str, int] = {}
+        # Per-sid id->node map, built lazily during replay (not used live).
+        # Mount/turn events that carry node_id/parent_id resolve through this;
+        # it's reset at the start of each replay() call.
+        self._replay_id2node: dict[str, dict[int, MessageNode]] = {}
         # Optional streaming-storage observer: when set, record_turn appends an
         # NDJSON event batch per turn to <stream_dir>/<sid>.stream.jsonl so the
         # tree can be rebuilt (replay) after a crash. None = in-memory only
@@ -434,6 +458,21 @@ class TrajectoryManager:
     def turn_count(self, sid: str) -> int:
         return self._turn_count.get(sid, 0)
 
+    def _assign_id(self, sid: str, node: MessageNode) -> int:
+        """Assign this session's next monotonic node id to ``node`` (root=0).
+
+        The id is the node's stable identity for serialization (the in-memory
+        parent/child pointers don't survive a write). Root is id 0; every
+        node created via record_turn gets the next id in sequence.
+        """
+        if node.node_id is not None:
+            return node.node_id
+        if sid not in self._next_id:
+            self._next_id[sid] = 0  # root takes 0
+        node.node_id = self._next_id[sid]
+        self._next_id[sid] += 1
+        return node.node_id
+
     def record_turn(
         self,
         sid: str,
@@ -452,6 +491,7 @@ class TrajectoryManager:
         )
 
         root = self._trees.setdefault(sid, MessageNode())
+        self._assign_id(sid, root)  # root = id 0 (no-op if already assigned)
         if self._sink is not None and not self._turn_count.get(sid):
             # First turn for this session: the sink's session event (implicit
             # dummy root). Written once per sid (turn_count gates it; replayed
@@ -460,7 +500,7 @@ class TrajectoryManager:
 
         node, depth = self._find_mount_point(root, prompt_messages)
         node, depth, rewritten = self._try_merge_assistant_rewrite(sid, node, prompt_messages, depth)
-        node, mounted = self._mount_prompt_messages(node, prompt_messages[depth:])
+        node, mounted = self._mount_prompt_messages(sid, node, prompt_messages[depth:])
         leaf = self._attach_assistant_leaf(sid, node, turn=turn, response_message=response_message, metadata=metadata)
 
         if self._sink is not None:
@@ -578,6 +618,9 @@ class TrajectoryManager:
             return 0
 
         applied = 0
+        # Fresh id->node map for this replay (id2node is populated as events
+        # apply; resetting keeps replay idempotent across repeated calls).
+        self._replay_id2node.pop(sid, None)
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -598,6 +641,10 @@ class TrajectoryManager:
 
     def _apply_replay_event(self, sid: str, ev: dict[str, Any]) -> None:
         etype = ev.get("type")
+        # Per-sid id->node map for id-addressed replay. Built lazily; the
+        # session event registers root as id 0. Used when events carry
+        # ``node_id``/``parent_id`` (new format); absent ids fall back to path.
+        id2node = self._replay_id2node.setdefault(sid, {})
         if etype == "session":
             # The implicit dummy root. fork_threshold is informational — warn
             # if it disagrees with the manager's (a config drift across runs).
@@ -607,21 +654,86 @@ class TrajectoryManager:
                     "replay(sid=%s): stream fork_threshold=%s but manager=%s",
                     sid, ft, self._fork_threshold,
                 )
-            self._trees.setdefault(sid, MessageNode())
+            root = self._trees.setdefault(sid, MessageNode())
             self._turn_count.setdefault(sid, 0)
+            # Register root as id 0 (the session event states root_id=0; old
+            # files without it still register root here so id-addressed
+            # mount/turn events with parent_id=0 resolve).
+            root.node_id = ev.get("root_id", 0)
+            id2node[root.node_id] = root
             return
+        # Tools dedup event: cache the full schema under its ref key so later
+        # turn events carrying only ``tools_ref`` can reattach ``metadata.tools``.
+        # Legacy files inline ``metadata.tools`` per turn (no ``tools`` event);
+        # those still work — the first turn's inline schema seeds the cache and
+        # later inlines just overwrite it (a no-op when they agree).
+        if etype == "tools":
+            ref = ev.get("ref")
+            if ref is not None:
+                self._tools_ref[ref] = ev.get("tools")
+            return
+        # Paths are ``depth`` (linear chain) or ``path`` (fork); decode_path
+        # accepts both and legacy ``path``-only events. Falling back to a bare
+        # ``path`` key would break on new linear events (no ``path`` field).
+        from anyharness.stream_sink import decode_path, tools_signature
         root = self._trees.setdefault(sid, MessageNode())
         self._turn_count.setdefault(sid, 0)
+
+        def resolve_parent(ev: dict[str, Any]) -> MessageNode | None:
+            """The parent node for a mount/turn event.
+
+            Prefers ``parent_id`` (direct lookup in id2node — O(1), no path
+            walk); falls back to ``decode_path(...)[:-1]`` for legacy/id-less
+            events. Returns None when the id is dangling (the parent's line
+            was a corrupt tail and got skipped) — the caller skips the event,
+            matching how path-out-of-bounds was skipped before, so a half-line
+            doesn't cascade.
+            """
+            pid = ev.get("parent_id")
+            if pid is not None:
+                p = id2node.get(pid)
+                if p is None:
+                    logger.warning(
+                        "replay(sid=%s): event parent_id=%s not seen yet "
+                        "(corrupt tail dropped the parent); skipping event",
+                        sid, pid,
+                    )
+                    return None
+                return p
+            return self._walk_path(root, decode_path(ev)[:-1])
+
         if etype == "mount":
-            parent = self._walk_path(root, ev["path"][:-1])
-            parent.add_child(MessageNode(role=ev.get("role"), message=self._rehydrate_message(ev.get("message"))))
+            parent = resolve_parent(ev)
+            if parent is None:
+                return
+            child = MessageNode(role=ev.get("role"), message=self._rehydrate_message(ev.get("message")))
+            if "node_id" in ev:
+                child.node_id = ev["node_id"]
+                id2node[child.node_id] = child
+            parent.add_child(child)
         elif etype == "turn":
-            parent = self._walk_path(root, ev["path"][:-1])
+            parent = resolve_parent(ev)
+            if parent is None:
+                return
+            md = dict(ev.get("metadata") or {})
+            # Reattach the full tools schema: a new turn carries ``tools_ref``
+            # (the dedup key) instead of the multi-KB schema; resolve it from
+            # the cached ``tools`` event. A legacy turn inlining ``tools``
+            # (no ref) keeps it as-is, and also seeds the cache for any later
+            # ref-bearing turn in a mixed file.
+            if "tools" in md:
+                self._tools_ref.setdefault(tools_signature(md["tools"]), md["tools"])
+            ref = md.pop("tools_ref", None)
+            if ref is not None:
+                md["tools"] = self._tools_ref.get(ref)
             asst = MessageNode(
                 role=ev.get("role", "assistant"),
                 message=self._rehydrate_message(ev.get("message")),
-                metadata=dict(ev.get("metadata") or {}),
+                metadata=md,
             )
+            if "node_id" in ev:
+                asst.node_id = ev["node_id"]
+                id2node[asst.node_id] = asst
             td = ev.get("turn")
             asst.turn = TurnRecord.model_validate(td) if td is not None else None
             asst.turn_index = ev.get("turn_index")
@@ -629,7 +741,13 @@ class TrajectoryManager:
             if asst.turn_index is not None and asst.turn_index > self._turn_count.get(sid, 0):
                 self._turn_count[sid] = asst.turn_index
         elif etype == "merge_rewrite":
-            node = self._walk_path(root, ev["path"])
+            # The rewritten node already exists in the tree; resolve it by id
+            # (preferred) or path, then demote in place.
+            nid = ev.get("node_id")
+            if nid is not None and nid in id2node:
+                node = id2node[nid]
+            else:
+                node = self._walk_path(root, decode_path(ev))
             node.metadata["merged_rewrite"] = {
                 "abandoned_turn_index": ev.get("abandoned_turn_index"),
                 "abandoned_response_tokens": ev.get("abandoned_response_tokens"),
@@ -752,6 +870,7 @@ class TrajectoryManager:
 
     def _mount_prompt_messages(
         self,
+        sid: str,
         node: MessageNode,
         remaining_messages: list[dict[str, Any]],
     ) -> tuple[MessageNode, list[MessageNode]]:
@@ -760,10 +879,12 @@ class TrajectoryManager:
         Returns ``(tail_node, created)`` — the deepest node after mounting (the
         chain's new tip) and the list of nodes created this call, in mount
         order. ``created`` is what the streaming sink logs as ``mount`` events.
+        Each created node is assigned a stable node id (for serialization).
         """
         created: list[MessageNode] = []
         for m in remaining_messages:
             node = node.add_child(MessageNode(role=m.get("role"), message=m))
+            self._assign_id(sid, node)
             created.append(node)
         return node, created
 
@@ -781,6 +902,7 @@ class TrajectoryManager:
             message=response_message,
             metadata=dict(metadata or {}),
         )
+        self._assign_id(sid, asst)
         asst.turn = turn
         asst.turn_index = self._turn_count.get(sid, 0) + 1
         node.add_child(asst)

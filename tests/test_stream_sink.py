@@ -454,3 +454,124 @@ def test_unresolved_tools_ref_does_not_crash(tmp_path):
     root = m._trees["d"]
     assert root.children[0].metadata.get("tools") is None
 
+
+# --------------------------------------------------------------------------- #
+# 9. node ids + parent_id: direct node reference alongside path addressing
+# --------------------------------------------------------------------------- #
+
+def test_node_ids_monotonic_and_linked_on_disk(tmp_path):
+    """Every mount/turn event carries a monotonic ``node_id`` and the correct
+    ``parent_id`` (root=0). The session event declares ``root_id: 0``."""
+    sink = TreeSink(tmp_path)
+    mgr = TrajectoryManager(sink=sink)
+    _two_turn_run(mgr, sid="s")  # user/asst/user/asst (linear)
+    import json as _json
+    evs = [_json.loads(l) for l in (tmp_path / "s.stream.jsonl").read_text(encoding="utf-8").splitlines()]
+    sess = [e for e in evs if e["type"] == "session"][0]
+    assert sess.get("root_id") == 0
+    node_evs = [e for e in evs if "node_id" in e]
+    ids = [e["node_id"] for e in node_evs]
+    # strictly increasing, starting at 1 (root=0 is in the session event)
+    assert ids == sorted(ids) == list(range(1, len(ids) + 1))
+    # linear chain: each node's parent is the previous node (root's child -> 0)
+    chain = [(e["node_id"], e["parent_id"]) for e in node_evs if e["type"] in ("mount", "turn")]
+    assert chain[0][1] == 0  # first node's parent is root
+    for (nid, _), (_, pid) in zip(chain, chain[1:]):
+        assert pid == nid  # each node's parent is the prior node
+
+
+def test_node_ids_round_trip_and_match_path(tmp_path):
+    """Replay rebuilds nodes with their ``node_id`` intact, the id->node map
+    is consistent, and id-resolution agrees with path-resolution for every
+    turn (the two addressing schemes point at the same node)."""
+    from anyharness.stream_sink import decode_path
+    sink = TreeSink(tmp_path)
+    mgr = TrajectoryManager(sink=sink)
+    _two_turn_run(mgr, sid="s")
+    base = Sample(index=0)
+    live = mgr.get_trajectory("s", base_sample=base)
+
+    replayed = TrajectoryManager()
+    replayed.replay("s", tmp_path / "s.stream.jsonl")
+    root = replayed._trees["s"]
+    id2node = replayed._replay_id2node["s"]
+
+    # collect every node, verify id2node[id] is the node itself
+    all_nodes = []
+    def collect(n):
+        all_nodes.append(n)
+        for c in n.children:
+            collect(c)
+    collect(root)
+    assert all(id2node[n.node_id] is n for n in all_nodes if n.node_id is not None)
+
+    # id and path resolve to the same object for each turn event
+    import json as _json
+    evs = [_json.loads(l) for l in (tmp_path / "s.stream.jsonl").read_text(encoding="utf-8").splitlines()]
+    for e in evs:
+        if e.get("type") == "turn":
+            by_id = id2node[e["node_id"]]
+            by_path = root
+            for idx in decode_path(e):
+                by_path = by_path.children[idx]
+            assert by_id is by_path
+
+    # parity vs the live (pre-drop) linearization
+    assert _sample_records(replayed.get_trajectory("s", base_sample=base)) == _sample_records(live)
+
+
+def test_fork_node_ids_parent_correct(tmp_path):
+    """A forked tree: both branch roots share the same ``parent_id`` (the
+    fork point), and id/path agree on the forked leaf."""
+    from anyharness.stream_sink import decode_path
+    import json as _json
+    p = tmp_path / "fk.stream.jsonl"
+    events = [
+        {"type": "session", "sid": "fk", "fork_threshold": 64, "root_id": 0},
+        {"type": "mount", "node_id": 1, "parent_id": 0, "path": [0], "role": "user", "message": _user("u1")},
+        {"type": "turn", "node_id": 2, "parent_id": 1, "path": [0, 0], "role": "assistant", "message": _asst("a1"),
+         "turn_index": 1, "turn": _turn([], [1]).model_dump(), "metadata": {"sid": "fk"}},
+        {"type": "mount", "node_id": 3, "parent_id": 2, "path": [0, 0, 0], "role": "user", "message": _user("u2a")},
+        {"type": "turn", "node_id": 4, "parent_id": 3, "path": [0, 0, 0, 0], "role": "assistant", "message": _asst("a2a"),
+         "turn_index": 2, "turn": _turn([], [2]).model_dump(), "metadata": {"sid": "fk"}},
+        # fork: sibling 1 under the turn-1 node
+        {"type": "mount", "node_id": 5, "parent_id": 2, "path": [0, 0, 1], "role": "user", "message": _user("u2b")},
+        {"type": "turn", "node_id": 6, "parent_id": 5, "path": [0, 0, 1, 0], "role": "assistant", "message": _asst("a2b"),
+         "turn_index": 3, "turn": _turn([], [3]).model_dump(), "metadata": {"sid": "fk"}},
+    ]
+    p.write_text("".join(_json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    m = TrajectoryManager(fork_threshold_tokens=64)
+    m.replay("fk", p)
+    root = m._trees["fk"]
+    fork_node = root.children[0].children[0]  # id 2 — the fork point
+    assert fork_node.node_id == 2
+    assert len(fork_node.children) == 2  # the fork
+    branch_ids = [c.node_id for c in fork_node.children]
+    assert branch_ids == [3, 5]
+    assert all(c.parent.node_id == 2 for c in fork_node.children)
+    # id and path agree on the forked leaf
+    id2node = m._replay_id2node["fk"]
+    leafB = id2node[6]
+    by_path = root.children[0].children[0].children[1].children[0]
+    assert leafB is by_path
+    assert leafB.message == _asst("a2b")
+
+
+def test_dangling_parent_id_skipped_not_crashed(tmp_path):
+    """A turn whose ``parent_id`` was never registered (its mount line was a
+    corrupt tail, dropped) is skipped with a warning, not raised — matching
+    how out-of-bounds paths were skipped, so a half-line doesn't cascade."""
+    import json as _json
+    p = tmp_path / "dang.stream.jsonl"
+    events = [
+        {"type": "session", "sid": "d", "fork_threshold": 64, "root_id": 0},
+        # turn referencing parent_id=99 that was never emitted
+        {"type": "turn", "node_id": 5, "parent_id": 99, "depth": 1, "role": "assistant",
+         "message": _asst("x"), "turn_index": 1,
+         "turn": _turn([], [1]).model_dump(), "metadata": {"sid": "d"}},
+    ]
+    p.write_text("".join(_json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    m = TrajectoryManager(fork_threshold_tokens=1024)
+    m.replay("d", p)  # must not raise
+    assert len(m._trees["d"].children) == 0  # the dangling event was skipped
+

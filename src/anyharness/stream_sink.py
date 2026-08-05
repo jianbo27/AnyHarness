@@ -199,7 +199,9 @@ class TreeSink:
     def on_session(self, sid: str, fork_threshold: int) -> None:
         """The first event for a session (the implicit dummy root)."""
         self._tools_sig[sid] = None  # no tools event emitted yet this session
-        self._emit(sid, {"type": "session", "sid": sid, "fork_threshold": fork_threshold})
+        # Root is node_id 0; downstream ids reference it as parent_id=0. Stated
+        # explicitly here so replay can register id 0 before any mount/turn.
+        self._emit(sid, {"type": "session", "sid": sid, "fork_threshold": fork_threshold, "root_id": 0})
 
     def _emit_tools_once(self, sid: str, tools: Any) -> str | None:
         """Write a ``tools`` event once per (sid, tools signature).
@@ -219,6 +221,23 @@ class TreeSink:
             self._emit(sid, {"type": "tools", "sid": sid, "ref": sig, "tools": to_wire(tools)})
             self._tools_sig[sid] = sig
         return sig
+
+    def _node_ids(self, node: "MessageNode") -> dict[str, int]:
+        """The ``node_id``/``parent_id`` fields for an event referencing ``node``.
+
+        Both ids come from the manager's monotonic counter (root=0), so they
+        survive serialization. Absent (``{}``) when the node has no id (built
+        outside the manager, e.g. in tests) — replay treats absent ids as
+        "not present" and falls back to path/depth. Parent id is ``0`` for
+        root's direct children (root itself is id 0).
+        """
+        nid = getattr(node, "node_id", None)
+        if nid is None:
+            return {}
+        pid = getattr(node.parent, "node_id", None) if node.parent is not None else 0
+        out: dict[str, int] = {"node_id": nid}
+        out["parent_id"] = pid if pid is not None else 0
+        return out
 
     def on_turn(
         self,
@@ -242,15 +261,19 @@ class TreeSink:
         them in this order so paths stay valid (merge is in-place; mounts
         extend under it).
 
-        Paths use :func:`encode_path` (linear chain → ``depth``, fork →
-        ``path``); the tool schema is deduped via :meth:`_emit_tools_once`
-        (one ``tools`` event, turns carry ``tools_ref``).
+        Each event carries BOTH a path (``depth`` for linear, ``path`` for
+        fork — the absolute-coordinate, stateless address) AND a
+        ``node_id``/``parent_id`` pair (the relative-coordinate, direct
+        reference). They coexist: path is the primary replay address (works
+        on old files); node ids are a convenience for downstream tooling and
+        cross-node reference, validated against the path on replay.
         """
         if rewritten is not None:
             mr = rewritten.metadata.get("merged_rewrite")
             self._emit(sid, {
                 "type": "merge_rewrite",
                 **encode_path(path_of(rewritten)),
+                **self._node_ids(rewritten),
                 "abandoned_turn_index": mr.get("abandoned_turn_index") if mr else None,
                 "abandoned_response_tokens": mr.get("abandoned_response_tokens") if mr else None,
                 "new_message": to_wire(rewritten.message),
@@ -259,6 +282,7 @@ class TreeSink:
             self._emit(sid, {
                 "type": "mount",
                 **encode_path(path_of(node)),
+                **self._node_ids(node),
                 "role": node.role,
                 "message": to_wire(node.message),
             })
@@ -275,6 +299,7 @@ class TreeSink:
         self._emit(sid, {
             "type": "turn",
             **encode_path(path_of(leaf)),
+            **self._node_ids(leaf),
             "role": leaf.role,
             "message": to_wire(leaf.message),
             "turn_index": leaf.turn_index,

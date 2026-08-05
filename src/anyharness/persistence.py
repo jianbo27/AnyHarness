@@ -63,11 +63,6 @@ class TrajectoryPersistence:
         self._tokenizer = tokenizer
         self._export_callback = export_callback
 
-    @property
-    def has_dump(self) -> bool:
-        """True if a TreeSink dump is configured (stream_dir was set)."""
-        return self.dump is not None
-
     def dump_file_path(self, sid: str) -> Path | None:
         """Path to the on-disk dump for ``sid``, or None if no dump configured."""
         if self.dump is None:

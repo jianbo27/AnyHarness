@@ -335,8 +335,6 @@ async def _render_stream(request, blocks, stop_reason, in_tok, out_tok) -> web.S
     await sse.send_event_raw("message_stop", {"type": "message_stop"})
     return sse.response
 
-    return out
-
 
 # count_tokens runs every turn but the client uses it only as a hint, not a
 # hard budget, so returning 0 is fine.

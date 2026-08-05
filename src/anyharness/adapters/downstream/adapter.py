@@ -29,7 +29,6 @@ from anyharness.adapters.downstream.messages import (
     _tools_to_chat_tools,
     _translate_messages,
 )
-from anyharness.adapters.downstream.common import _request_session_id
 from anyharness.adapters.downstream.chat import _respond_chat, _translate_chat
 from anyharness.adapters.downstream.responses import _respond_responses, _translate_responses
 

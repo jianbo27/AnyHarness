@@ -19,7 +19,6 @@ directly via ``self.tokenizer.<name>``.
 
 from __future__ import annotations
 
-import itertools
 import json
 
 from anyharness.adapters.wire_model import WireModel
@@ -190,26 +189,6 @@ class AdapterTokenizer:
     def decode(self, ids: list[int], *, skip_special_tokens: bool = False) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)
 
-    # -- mismatch warning (mint renders the chat template locally) --
-
-    def warn_if_mismatched(self, served_model: str, log_prefix: str, session_id,
-                           logger, _warned: set) -> None:
-        local = self.name_or_path
-        if not served_model or not local:
-            return
-        key = f"{local}->{served_model}"
-        if key in _warned:
-            return
-        if _family(local) != _family(served_model):
-            _warned.add(key)
-            logger.warning(
-                "[%s] sid=%s local tokenizer %r may not match served model %r; mint "
-                "mode renders the chat template locally, so a mismatch yields prompts "
-                "the server misreads (often echoing the prompt back). Point MODEL_PATH "
-                "at the served model's tokenizer.",
-                log_prefix, session_id, local, served_model,
-            )
-
     # -- multimodal image chunk construction (JPEG + expected_tokens) --
     # All pixel work (image-processor loading, expected_tokens sizing, the PNG->JPEG
     # re-encode, and the per-backend image extraction shapes) lives on the
@@ -282,12 +261,6 @@ class AdapterTokenizer:
                 m2["tool_calls"].append(tc2)
             renderable.append(m2)
         return renderable
-
-
-def _family(name: str) -> str:
-    """Leading alphabetic run of the model name: Qwen3.6-35B-A3B -> "qwen"."""
-    leaf = name.rstrip("/").split("/")[-1].lower()
-    return "".join(itertools.takewhile(str.isalpha, leaf))
 
 
 def _render_token_ids(

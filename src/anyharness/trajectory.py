@@ -495,15 +495,13 @@ class TrajectoryManager:
         if root is None:
             return []
 
+        from anyharness.trajectory_dumper import iter_leaf_chains
         samples: list[Sample] = []
         # Call-local seen set: the first leaf to reach a shared generated node
         # trains it, later siblings re-emit it as loss_mask=0 context. Lives in
         # this pass only (not on the tree), so peek is repeatable/non-destructive.
         seen: set[int] = set()
-        for routing_leaf in root.leaves():
-            if routing_leaf.is_root:
-                continue
-            chain = routing_leaf.path_from_root()
+        for chain in iter_leaf_chains(root, policy="all"):
             samples.extend(
                 self._chain_to_samples(
                     chain, base_sample=base_sample, extra_metadata=extra_metadata,

@@ -406,12 +406,9 @@ def peek_trajectory_messages(
     if isinstance(extra_metadata, dict) and extra_metadata.get("tools") is not None:
         session_tools = extra_metadata["tools"]
 
+    from anyharness.trajectory_dumper import iter_leaf_chains
     samples: list[Sample] = []
-    for routing_leaf in root.leaves():
-        if routing_leaf.is_root:
-            continue
-        chain = routing_leaf.path_from_root()
-
+    for chain in iter_leaf_chains(root, policy="all"):
         raw_messages: list[dict] = []
         for node in chain:
             if node.message is None:

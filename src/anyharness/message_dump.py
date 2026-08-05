@@ -39,6 +39,7 @@ from typing import Any
 from .types import Sample
 from .adapters.wire_model import WireModel, to_wire
 from .adapters.downstream import flatten_content, tool_call_dict
+from .trajectory_dumper import iter_leaf_chains
 
 
 # ===========================================================================
@@ -373,8 +374,9 @@ def peek_trajectory_messages(
     (peek + pop the sid).
 
     Mirrors :meth:`TrajectoryManager.peek_trajectory`: walk every routing leaf
-    (``root.leaves()``, skipping the dummy root), follow ``path_from_root()``,
-    and for each leaf chain collect ``node.message`` for every node whose
+    via :func:`iter_leaf_chains(root, policy="all")` (which enumerates leaves
+    skipping the dummy root), and for each leaf chain collect ``node.message``
+    for every node whose
     message is set into an ordered ``messages`` list. One ``Sample`` is emitted
     per leaf.
 
@@ -406,7 +408,6 @@ def peek_trajectory_messages(
     if isinstance(extra_metadata, dict) and extra_metadata.get("tools") is not None:
         session_tools = extra_metadata["tools"]
 
-    from anyharness.trajectory_dumper import iter_leaf_chains
     samples: list[Sample] = []
     for chain in iter_leaf_chains(root, policy="all"):
         raw_messages: list[dict] = []

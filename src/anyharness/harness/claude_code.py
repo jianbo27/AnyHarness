@@ -105,8 +105,14 @@ class ClaudeCodeHarness(Harness):
             **self.static_env,
         }
         if upstream_token:
-            # claude-code sends ANTHROPIC_AUTH_TOKEN as the Authorization: Bearer
-            # header; the adapter forwards it verbatim to the messages upstream.
+            # Set BOTH: claude >=2.1 reads its key from ANTHROPIC_API_KEY (its
+            # apiKeySource reports "ANTHROPIC_API_KEY" and ignores _AUTH_TOKEN,
+            # so with only the latter it treats apiKeySource="none" and skips the
+            # adapter entirely). ANTHROPIC_AUTH_TOKEN is kept so the harness's
+            # documented "claude sends it as the Authorization: Bearer header"
+            # path still works on older CLIs. The adapter forwards upstream
+            # using ANYHARNES_UPSTREAM_API_KEY regardless.
+            env["ANTHROPIC_API_KEY"] = upstream_token
             env["ANTHROPIC_AUTH_TOKEN"] = upstream_token
         return env
 

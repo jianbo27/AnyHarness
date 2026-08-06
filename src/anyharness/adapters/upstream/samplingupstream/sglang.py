@@ -1,7 +1,7 @@
 """sglang sampling upstream: native ``/generate`` with return_logprob.
 
 Token-in token-out (TITO): ``input_ids`` (placeholder tokens KEPT for vision) →
-``meta_info.output_token_logprobs`` (per-position ``(logprob, token_id)``) +
+``meta_info.output_token_logprobs`` (per-position ``(logprob, token_id, *text)``) +
 ``output_top_logprobs`` (top-k alternatives). Multimodal via the ``image_data``
 field (data-URI strings paired to the ``<|image_pad|>`` run in ``input_ids``).
 """
@@ -35,11 +35,14 @@ def _sglang_topk_to_typed(
 ) -> TopkLogprobs | None:
     """Convert sglang ``output_top_logprobs`` to a sentinel-padded TopkLogprobs.
 
-    sglang returns ``list[list[(logprob, token_id)]]`` — per position, up to k
-    alternatives (fewer when the position had fewer candidates). We split into
-    paired dense arrays and pad short positions with ``(0, MASK_LOGPROB)`` so the
-    pair is rectangular ``(num_tokens, k)`` — the Mint SDK TopkPromptLogprobs
-    convention. None when the upstream returned no top-k.
+    sglang returns ``list[list[(logprob, token_id, *text)]]`` per position — up
+    to k alternatives (fewer when the position had fewer candidates). Older
+    sglang omitted the trailing ``text`` (a 2-tuple); newer includes it (a
+    3-tuple). We read only the first two elements by index so both shapes work,
+    split into paired dense arrays, and pad short positions with
+    ``(0, MASK_LOGPROB)`` so the pair is rectangular ``(num_tokens, k)`` — the
+    Mint SDK TopkPromptLogprobs convention. None when the upstream returned no
+    top-k.
     """
     if not raw:
         return None
@@ -50,8 +53,11 @@ def _sglang_topk_to_typed(
             token_ids.append([0] * k)
             logprobs.append([MASK_LOGPROB] * k)
             continue
-        ids = [int(tid) for _, tid in position]
-        lps = [float(lp) for lp, _ in position]
+        # sglang's per-position entry is a (logprob, token_id) pair on older
+        # versions and a (logprob, token_id, text) triple on newer ones. Index
+        # the first two by position so both shapes unpack the same way.
+        ids = [int(p[1]) for p in position]
+        lps = [float(p[0]) for p in position]
         if len(ids) < k:
             pad = k - len(ids)
             ids += [0] * pad
@@ -157,7 +163,7 @@ async def call_sglang_generate(
         output_token_logprobs = meta.get("output_token_logprobs") or []
         output_ids = [x[1] for x in output_token_logprobs]
         output_log_probs = [float(x[0]) for x in output_token_logprobs]
-        # top-k alternative logprobs per position: list of [(logprob, token_id), ...]
+        # top-k alternative logprobs per position: list of [(logprob, token_id, *text), ...]
         # (None when SLIME_TOP_LOGPROBS not set / upstream didn't return them).
         output_top_logprobs = meta.get("output_top_logprobs") or None
         finish = (meta.get("finish_reason") or {}).get("type", "stop") or "stop"

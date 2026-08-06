@@ -355,13 +355,28 @@ def test_path_encoding_linear_collapses_to_depth():
     assert decode_path({}) == []
 
 
-def test_path_encoding_fork_keeps_list():
-    """A forked path (any sibling idx > 0) can't collapse to one int; it stays
-    a list, and decodes back exactly."""
+def test_path_encoding_fork_is_sparse_rle():
+    """A forked path (any sibling idx > 0) is stored sparse (run-length): only
+    the non-zero (pos, val) pairs + depth. The common long-chain-with-one-fork
+    shape collapses from an N-long list to one pair + one int."""
     from anyharness.stream_sink import encode_path, decode_path
-    p = [0, 1, 0]
-    assert encode_path(p) == {"path": [0, 1, 0]}
+    # short fork: [0,1,0] -> only the (1,1) pair + depth 3
+    assert encode_path([0, 1, 0]) == {"fork": [[1, 1]], "depth": 3}
+    assert decode_path({"fork": [[1, 1]], "depth": 3}) == [0, 1, 0]
+    # long chain with one fork: 8-list with a single 1 -> one pair + depth 8
+    long_fork = [1, 0, 0, 0, 0, 0, 0, 0]
+    assert encode_path(long_fork) == {"fork": [[0, 1]], "depth": 8}
+    assert decode_path({"fork": [[0, 1]], "depth": 8}) == long_fork
+    # multiple non-zero positions all kept
+    assert encode_path([1, 2, 0, 3]) == {"fork": [[0, 1], [1, 2], [3, 3]], "depth": 4}
+    assert decode_path({"fork": [[0, 1], [1, 2], [3, 3]], "depth": 4}) == [1, 2, 0, 3]
+
+
+def test_path_encoding_legacy_path_still_decodes():
+    """Legacy events written before RLE (the full ``path`` list) still decode."""
+    from anyharness.stream_sink import decode_path
     assert decode_path({"path": [0, 1, 0]}) == [0, 1, 0]
+    assert decode_path({"path": [1, 0, 0, 0, 0, 0, 0, 0]}) == [1, 0, 0, 0, 0, 0, 0, 0]
 
 
 def test_forked_tree_round_trips_through_stream(tmp_path):

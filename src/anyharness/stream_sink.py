@@ -25,11 +25,15 @@ Design — event-sourcing, path-addressed (+ node ids):
   almost always a single chain (no forks: every index is 0). Writing that as
   ``[0,0,0,0,0]`` is a unary depth count wasting bytes and clarity, so a
   linear chain is stored as ``depth: <n>`` (one int = the path length). A
-  forked path — any sibling index > 0 — is stored as the full ``path`` list,
-  since a single int can't encode a branching sequence without a
-  collision-prone or integer-overflowing bijection (Gödel primes balloon
-  exponentially; depth 11 is already a 12-digit int). Replay reads whichever
-  field is present, so old ``path``-only files replay unchanged.
+  forked path — any sibling index > 0 — is stored **sparse (run-length)** as
+  ``{"fork": [[pos, val], ...], "depth": <n>}``: only the non-zero
+  ``(position, value)`` pairs, since the common real shape is a long chain
+  with one fork (``[1,0,0,0,0,0,0,0]`` → ``{"fork": [[1,1]], "depth": 8}``).
+  A single int can't encode a branching sequence without a collision-prone
+  or integer-overflowing bijection (Gödel primes balloon exponentially), so
+  the sparse pair-list is the compact form. Replay reads whichever field is
+  present (``fork``+``depth``, ``depth``, or legacy ``path``), so old
+  ``path``-only files replay unchanged.
 * **Tools dedup** — the tool schema (``metadata.tools``) is identical every
   turn of a session (tools don't change mid-session), but the naive form wrote
   the full multi-KB schema into every turn event (~80% of file size). The
@@ -97,27 +101,47 @@ def path_of(node: "MessageNode") -> list[int]:
 def encode_path(path: list[int]) -> dict[str, Any]:
     """Serialize a path compactly for a stream event.
 
-    A pure linear chain (every index 0, the common case) collapses to
-    ``{"depth": n}`` — one int, the path length. Any fork (an index > 0)
-    can't be losslessly folded into a single int without an
-    exponential/overflowing bijection, so it stays as ``{"path": [...]}``.
+    Three shapes, by how sparse the path is:
 
-    Either field is absent → root (``[]``). :func:`decode_path` reads
-    whichever field is present, so legacy ``path``-only events decode too.
+    * root (``[]``) → ``{}``
+    * pure linear chain (every index 0) → ``{"depth": n}`` — one int
+    * fork (any index > 0) → ``{"fork": [[pos, val], ...], "depth": n}`` —
+      run-length sparse: only the non-zero ``(position, value)`` pairs are
+      stored; every other position is 0. ``[1,0,0,0,0,0,0,0]`` becomes
+      ``{"fork": [[1,1]], "depth": 8}``. The common real shape (a long chain
+      with one fork) collapses from an N-long list to one pair + one int.
+
+    :func:`decode_path` reads whichever field is present, so legacy
+    ``path``-only events (the pre-RLE full list) decode too.
     """
     if not path:
         return {}
     if all(idx == 0 for idx in path):
         return {"depth": len(path)}
-    return {"path": list(path)}
+    # Sparse: keep only non-zero (position, value) pairs. A long chain with a
+    # single fork is [[fork_pos, fork_val]] + depth, not the full N-list.
+    forks = [[i, idx] for i, idx in enumerate(path) if idx != 0]
+    return {"fork": forks, "depth": len(path)}
 
 
 def decode_path(ev: dict[str, Any]) -> list[int]:
-    """Inverse of :func:`encode_path`. ``depth`` → ``[0]*n``; ``path`` → list.
+    """Inverse of :func:`encode_path`.
 
-    Accepts legacy events (``path`` only) and new ones (``depth`` for linear
-    chains, ``path`` for forks). Missing both → ``[]`` (the root).
+    * ``depth`` (no ``fork``) → ``[0]*n`` (linear chain).
+    * ``fork`` + ``depth`` → sparse: a depth-length all-zero list with the
+      ``(pos, val)`` pairs filled in.
+    * ``path`` (legacy, pre-RLE full list) → as-is.
+    * none → ``[]`` (the root).
+
+    Accepts legacy ``path``-only events and the new ``depth``/``fork`` forms.
     """
+    if "fork" in ev:
+        n = int(ev.get("depth", 0))
+        out = [0] * n
+        for pos, val in ev["fork"]:
+            if 0 <= pos < n:
+                out[pos] = int(val)
+        return out
     if "depth" in ev:
         return [0] * int(ev["depth"])
     if "path" in ev:

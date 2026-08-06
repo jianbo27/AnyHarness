@@ -37,7 +37,7 @@ import json
 from typing import Any
 
 from .types import Sample
-from .adapters.wire_model import WireModel, to_wire
+from .adapters.wire_model import WireModel, to_wire, wire_dumps
 from .adapters.downstream import flatten_content, tool_call_dict
 from .trajectory_dumper import iter_leaf_chains
 
@@ -129,7 +129,7 @@ def anthropic_wire_to_sft(
         if not isinstance(content, list):
             continue
         for b in content:
-            if isinstance(b, dict) and b.get("type") == "tool_use":
+            if isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use"):
                 call_id = b.get("id")
                 name = b.get("name")
                 if call_id and isinstance(name, str):
@@ -160,13 +160,33 @@ def anthropic_wire_to_sft(
                     if name:
                         tool_msg["name"] = name
                     sft_messages.append(tool_msg)
+                elif isinstance(b, dict) and b.get("type") in (
+                    "web_search_tool_result", "web_fetch_tool_result",
+                    "bash_code_execution_tool_result",
+                    "text_editor_code_execution_tool_result",
+                    "code_execution_tool_result",
+                ):
+                    # Server-tool result (Anthropic-executed). flatten_content
+                    # doesn't know web_result/_result shapes, so serialize the
+                    # whole block to preserve the search/fetch output + its
+                    # srvtoolu_ pairing id.
+                    tid = b.get("tool_use_id") or ""
+                    tm: dict[str, Any] = {
+                        "role": "tool",
+                        "content": wire_dumps(b, ensure_ascii=False),
+                        "tool_call_id": tid,
+                    }
+                    nm = tool_name_by_id.get(tid)
+                    if nm:
+                        tm["name"] = nm
+                    sft_messages.append(tm)
                 elif isinstance(b, dict) and b.get("type") == "text":
                     sft_messages.append({"role": "user", "content": b.get("text", "")})
                 else:
                     sft_messages.append({"role": "user", "content": flatten_content(b)})
             continue
         if role == "assistant":
-            texts, thinkings, tcs = [], [], []
+            texts, thinkings, server_tcs, client_tcs, server_results = [], [], [], [], []
             blocks = (
                 content
                 if isinstance(content, list)
@@ -179,9 +199,11 @@ def anthropic_wire_to_sft(
                     texts.append(b.get("text", ""))
                 elif b.get("type") == "thinking":
                     thinkings.append(b.get("thinking", ""))
-                elif b.get("type") == "tool_use":
-                    # arguments stays a dict (not a JSON string); wire-only id dropped
-                    tcs.append(
+                elif b.get("type") == "server_tool_use":
+                    # Anthropic-executed (no client tool_result round trip);
+                    # surface as a tool_call BEFORE client tool_calls (Anthropic
+                    # requires client `tool_use` last in a mixed turn — #13013).
+                    server_tcs.append(
                         {
                             "type": "function",
                             "function": {
@@ -190,12 +212,42 @@ def anthropic_wire_to_sft(
                             },
                         }
                     )
+                elif b.get("type") == "tool_use":
+                    client_tcs.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": b.get("name", "tool"),
+                                "arguments": b.get("input") or {},
+                            },
+                        }
+                    )
+                elif b.get("type") in ("web_search_tool_result", "web_fetch_tool_result",
+                                       "bash_code_execution_tool_result",
+                                       "text_editor_code_execution_tool_result",
+                                       "code_execution_tool_result"):
+                    server_results.append(b)
             mo: dict[str, Any] = {"role": "assistant", "content": "".join(texts)}
             if thinkings:
                 mo["reasoning_content"] = "".join(thinkings)
+            tcs = server_tcs + client_tcs  # server calls first, client calls last
             if tcs:
                 mo["tool_calls"] = tcs
             sft_messages.append(mo)
+            # Server-tool results inlined in the assistant content (Anthropic runs
+            # the tool mid-turn) are emitted as role:tool messages after the
+            # assistant turn, paired by srvtoolu_ id.
+            for b in server_results:
+                tid = b.get("tool_use_id") or ""
+                srm: dict[str, Any] = {
+                    "role": "tool",
+                    "content": wire_dumps(b, ensure_ascii=False),
+                    "tool_call_id": tid,
+                }
+                nm = tool_name_by_id.get(tid)
+                if nm:
+                    srm["name"] = nm
+                sft_messages.append(srm)
             continue
         if role == "tool":
             # already OpenAI-shape tool message; preserve tool_call_id if present
@@ -217,6 +269,13 @@ def _tools_to_chat_tools(anth_tools: list[dict] | None) -> list[dict] | None:
     (GAP C: matches :func:`export_covered_claude_events_to_glm52_sft.anthropic_tool_to_glm52_def`,
     i.e. what the model saw at rollout).
 
+    Server-side / built-in tool definitions (``type`` other than ``"function"``)
+    pass through VERBATIM — they are provider-private capabilities (web_search /
+    code_execution / mcp_toolset / ...) that must not be re-wrapped as client
+    function tools (that would drop ``max_uses`` / ``allowed_domains`` / etc.
+    and mislabel them as client-executed). Matches the adapter path's
+    :func:`anyharness.adapters.downstream.messages._is_server_tool_def`.
+
     Deliberately NOT imported from :func:`anyharness.adapters._tools_to_chat_tools`
     (which defaults to ``{"type":"object","properties":{}}``): the dump path
     aligns to the production GLM-5.2 converter's schema, the adapter path
@@ -228,7 +287,13 @@ def _tools_to_chat_tools(anth_tools: list[dict] | None) -> list[dict] | None:
         return None
     ts: list[dict] = []
     for t in anth_tools:
-        if not isinstance(t, dict) or "name" not in t:
+        if not isinstance(t, dict):
+            continue
+        tt = t.get("type")
+        if tt and tt != "function":
+            ts.append(dict(t))  # server/builtin tool: passthrough verbatim
+            continue
+        if "name" not in t:
             continue
         params = t.get("input_schema") or t.get("parameters") or {
             "type": "object",

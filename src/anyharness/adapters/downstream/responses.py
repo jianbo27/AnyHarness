@@ -104,6 +104,25 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
                     msg["thinking_signature"] = pending_signature
                     pending_signature = ""
             translated.append(msg)
+        elif itype in _OPENAI_HOSTED_TOOL_ITEMS:
+            # OpenAI hosted-tool item replayed in ``input`` history (a prior
+            # server-executed web_search / file_search / code_interpreter /
+            # computer call). The Responses API normally carries these via
+            # ``previous_response_id`` server state, but a harness that replays
+            # full history sends them as input items. Dropping them silently
+            # loses the search/exec the model conditioned on AND forks the tree
+            # (the stored turn had it, the replayed echo doesn't). Cross-
+            # provider translation is impossible (OpenAI-private backends), so
+            # preserve the item as a JSON text block on an assistant message,
+            # mirroring the output side (responses_output_to_blocks).
+            serialized = _serialize_item_passthrough(item)
+            prev = translated[-1] if translated else None
+            if isinstance(prev, dict) and prev.get("role") == "assistant" \
+                    and not isinstance(prev, ToolMessage):
+                prev["content"] = (prev.get("content") or "") + "\n" + serialized \
+                    if prev.get("content") else serialized
+            else:
+                translated.append({"role": "assistant", "content": serialized})
         elif itype == "function_call":
             # assistant tool call — arguments is a JSON string
             args = item.get("arguments", "{}")
@@ -156,6 +175,43 @@ def _translate_responses(body: dict) -> tuple[list[dict], list[dict] | None]:
     return translated, body.get("tools")
 
 
+# OpenAI hosted-tool (server-executed) output item types in the Responses API.
+# These are NOT function_call items (client-side) — they are top-level output
+# items the OpenAI backend executed itself (web_search_call / file_search_call
+# / code_interpreter_call / computer_call). They cannot be translated to client
+# function tools (the search/vector/sandbox backends are OpenAI-private), so the
+# adapter preserves them as passthrough JSON rather than coercing or dropping.
+_OPENAI_HOSTED_TOOL_ITEMS: frozenset[str] = frozenset({
+    "web_search_call", "file_search_call", "code_interpreter_call",
+    "computer_call", "image_generation_call", "mcp_call",
+})
+
+
+def _serialize_item_passthrough(item: Any) -> str:
+    """Serialize an opaque hosted-tool item (pydantic / _AttrView / dict) to a
+    JSON string for passthrough preservation. Falls back to str() when the
+    item isn't JSON-serializable (e.g. a pydantic model with custom types)."""
+    import json as _json
+    from anyharness.adapters.wire_model import to_wire
+    # _AttrView wraps a parsed dict; reach the underlying dict. pydantic models
+    # expose .model_dump(). Plain dicts pass through to_wire (identity).
+    if isinstance(item, dict):
+        obj = item
+    elif hasattr(item, "model_dump"):
+        obj = item.model_dump()
+    else:
+        # _AttrView / SimpleNamespace-style: best-effort via to_wire (handles
+        # WireModel; for _AttrView fall back to str below).
+        try:
+            obj = to_wire(item)
+        except Exception:
+            return str(item)
+    try:
+        return _json.dumps(obj, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(obj)
+
+
 def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
     """Convert an OpenAI Responses API response to Anthropic content blocks.
 
@@ -191,6 +247,19 @@ def responses_output_to_blocks(response: Any) -> tuple[list[dict], str]:
                 "name": _get(item, "name") or "tool",
                 "input": args if isinstance(args, dict) else {},
             })
+            continue
+        if item_type in _OPENAI_HOSTED_TOOL_ITEMS:
+            # OpenAI hosted-tool output item (web_search_call / file_search_call /
+            # code_interpreter_call / computer_call) — server-executed, self-
+            # contained: the call is already complete on OpenAI's side. Cross-
+            # provider translation is impossible (the search/vector/sandbox
+            # backends are OpenAI-private), so we DON'T coerce it to a client
+            # tool_use (that would mislabel a server call as client-executed and
+            # the harness would try to run it). Preserve the item as JSON text so
+            # the trajectory records that the server search/exec happened and
+            # the conversation replays with it present (else the tree forks:
+            # stored turn had the search, replayed history drops it).
+            blocks.append({"type": "text", "text": _serialize_item_passthrough(item)})
             continue
         if item_type == "reasoning":
             texts = []

@@ -14,7 +14,7 @@ import json
 from typing import Any, Literal
 
 
-def _synthesize_stop_reason(has_tool_use: bool, is_length: bool) -> str:
+def _synthesize_stop_reason(has_tool_use: bool, is_length: bool, *, finish: str | None = None) -> str:
     """Synthesize the Anthropic wire stop_reason from internal signals (the
     REVERSE of _map_stop_reason which goes wire→internal).
 
@@ -25,10 +25,17 @@ def _synthesize_stop_reason(has_tool_use: bool, is_length: bool) -> str:
     only checked "length"); responses checked status instead of finish.
     Unified here so the "what counts as length" predicate is one place.
 
+    * finish="paused" → "pause_turn" (issue #45 GAP 5): a server-side agentic
+      loop paused mid-turn. Pass the raw finish_reason when the caller has it;
+      the adapter's pause_turn loop (GAP 4) normally consumes pauses, so this
+      only surfaces when the loop hits its cap or the caller passes a paused
+      finish through.
     * has_tool_use → "tool_use" (highest priority: a tool call is a stop)
     * is_length → "max_tokens" (budget exhausted)
     * else → "end_turn" (normal completion)
     """
+    if finish == "paused":
+        return "pause_turn"
     if has_tool_use:
         return "tool_use"
     if is_length:
@@ -533,10 +540,28 @@ def _build_reply_parts_from_blocks(
                 encrypted_parts.append(enc)
             else:
                 text_parts.append(wire_dumps(b, ensure_ascii=False))
-        elif bt == "tool_use":
+        elif bt in ("tool_use", "server_tool_use"):
+            # server_tool_use is Anthropic-executed (no client tool_result round
+            # trip), but it's still a tool call the model emitted — count it for
+            # stop_reason fidelity (a server-tool turn should not be reported as
+            # end_turn) and surface it as a tool_call so the manager_message /
+            # trajectory keeps the server-tool call.
             has_tool_use = True
             from anyharness.adapters.downstream import tool_call_dict
             manager_tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
+        elif bt in ("web_search_tool_result", "web_fetch_tool_result",
+                    "bash_code_execution_tool_result",
+                    "text_editor_code_execution_tool_result",
+                    "code_execution_tool_result"):
+            # Server-tool RESULT block (Anthropic ran the tool mid-turn and inlined
+            # it). On the generate path we DO NOT inline it into the assistant's
+            # text — that would diverge from the replay path
+            # (_translate_messages emits the result as a separate role:tool node
+            # the next turn), so the leaf would never match its echo by dict
+            # equality -> the tree forks every server-tool turn. The result is
+            # preserved as a routing role:tool node when the next replay carries
+            # it; here we just skip it on the assistant leaf.
+            continue
         elif bt == "code":
             # production converter appends code content as text
             text_parts.append(b.get("code", ""))
@@ -544,10 +569,10 @@ def _build_reply_parts_from_blocks(
             # multimodal: emit a reminder the model can't see it (matches production)
             text_parts.append(f"[{bt} omitted]")
         else:
-            # redacted_thinking / server_tool_use / unknown: preserve as JSON text
-            # (production content_part_to_text falls back to json.dumps) so content
-            # is never silently dropped. wire_dumps unwraps a WireModel block to
-            # its wire dict; a plain dict serializes unchanged.
+            # redacted_thinking / unknown: preserve as JSON text (production
+            # content_part_to_text falls back to json.dumps) so content is never
+            # silently dropped. wire_dumps unwraps a WireModel block to its wire
+            # dict; a plain dict serializes unchanged.
             text_parts.append(wire_dumps(b, ensure_ascii=False))
     manager_message: dict[str, Any] = {"role": "assistant", "content": "".join(t for t in text_parts if t)}
     if reasoning_parts:
@@ -564,9 +589,9 @@ def _build_reply_parts_from_blocks(
     if manager_tcs:
         manager_message["tool_calls"] = manager_tcs
     if has_tool_use:
-        stop_reason = _synthesize_stop_reason(True, finish == "length")
+        stop_reason = _synthesize_stop_reason(True, finish == "length", finish=finish)
     else:
-        stop_reason = _synthesize_stop_reason(False, finish == "length")
+        stop_reason = _synthesize_stop_reason(False, finish == "length", finish=finish)
     return manager_message, stop_reason
 
 

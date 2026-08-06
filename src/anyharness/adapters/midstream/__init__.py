@@ -88,6 +88,15 @@ _ANTHROPIC_STOP_REASON_MAP: dict[str, str] = {
     "end_turn": "stop",
     "stop_sequence": "stop",
     "tool_use": "tool_calls",
+    # pause_turn: the server-side agentic loop paused mid-turn (a server tool
+    # like web_search/code_execution is still running). Maps to "paused" so the
+    # value is distinguishable from a real terminal stop — a paused turn is NOT
+    # complete; a continuation request (re-send the assistant content as-is,
+    # same tools) resumes it. _run_turn does not yet drive that continuation
+    # loop server-side (TODO: issue #45 GAP 4); this mapping at least stops the
+    # paused reason from being silently coerced to "stop" and recorded as a
+    # finished turn.
+    "pause_turn": "paused",
 }
 
 
@@ -1393,6 +1402,101 @@ class BaseAdapter:
             # Distinct from UpStreamResponse/SamplingResult: this is the pipeline
             # view (turn + content_blocks + usage + top_logprobs).
             mid_resp = MidStreamResponse.from_result(result)
+
+            # --- pause_turn continuation loop (issue #45 GAP 4) -------------------
+            # A server-side agentic loop (web_search / code_execution / ...) may
+            # pause mid-turn: the upstream returns stop_reason "pause_turn" with an
+            # assistant turn that may end with an unresolved server_tool_use.
+            # Resume by sending the assistant content back and re-calling the
+            # upstream (same tools) until the turn completes. The client (Claude
+            # Code) never sees the pause — the adapter drives the continuation
+            # itself. Cap at a sane iteration count to bound a stuck loop; on
+            # exhausting the cap with the turn still paused, FAIL the request
+            # (a paused turn is not a terminal state and must not be reported as
+            # complete to the client / recorded as a finished trajectory turn).
+            pause_iters = 0
+            _MAX_PAUSE_ITERS = 16
+            # Accumulated assistant content for the continuation request: the
+            # Anthropic contract is to re-send the paused assistant turn verbatim
+            # as ONE message; on a repeated pause, that message grows (the new
+            # content extends it), it is NOT stacked as multiple assistant
+            # messages (that would violate the alternating-role rule). Tracked
+            # separately so the single assistant message is replaced each iter.
+            paused_assistant_blocks: list = []
+            while mid_resp.turn.finish_reason == "paused" and pause_iters < _MAX_PAUSE_ITERS:
+                pause_iters += 1
+                self.logger.debug(
+                    "[%s] sid=%s pause_turn continuation %d", self.log_prefix, sid, pause_iters,
+                )
+                # Accumulate the paused content into ONE assistant message and
+                # (re)place it as the last assistant message in both the
+                # messages-mode body and the hub translated list (chat/responses
+                # inbound rebuild the upstream body from `translated` via
+                # _anthropic_body_from_hub, so the appended turn must land there
+                # too, not only in mid.body).
+                paused_assistant_blocks = paused_assistant_blocks + (mid_resp.content_blocks or [])
+                _asst_msg = {"role": "assistant", "content": list(paused_assistant_blocks)}
+                _msgs = mid.body.setdefault("messages", [])
+                # Replace any prior pause-loop assistant message (last entry if
+                # it's ours) instead of stacking consecutive assistant messages.
+                if _msgs and _msgs[-1].get("role") == "assistant" and "pause_loop" in _msgs[-1]:
+                    _msgs[-1] = {**_asst_msg, "pause_loop": True}
+                else:
+                    _msgs.append({**_asst_msg, "pause_loop": True})
+                # Mirror into translated (hub shape) so chat/responses inbound
+                # rebuilds the upstream body with the appended turn.
+                _t = mid.translated
+                if _t and _t[-1].get("role") == "assistant" and _t[-1].get("pause_loop"):
+                    _t[-1] = {**_asst_msg, "pause_loop": True}
+                else:
+                    mid.translated.append({**_asst_msg, "pause_loop": True})
+                result = await self._call_upstream(
+                    mid.prompt_ids, s, mid.body, sid,
+                    mid=mid,
+                )
+                cont_resp = MidStreamResponse.from_result(result)
+                # Accumulate content_blocks (the continuation's blocks extend the
+                # paused turn's blocks — one continuous turn). Take the final
+                # (terminal) finish_reason + usage. output_ids is NOT
+                # concatenated: for the messages path it's a text re-encoding
+                # per call, so splicing two independent encodings is incoherent;
+                # use the continuation's (the terminal call's) ids, matching how
+                # a single completed turn would record them.
+                mid_resp = MidStreamResponse(
+                    turn=TurnRecord(
+                        prompt_ids=mid_resp.turn.prompt_ids,
+                        output_ids=cont_resp.turn.output_ids,
+                        finish_reason=cont_resp.turn.finish_reason,
+                        output_log_probs=cont_resp.turn.output_log_probs,
+                        ill_formed=mid_resp.turn.ill_formed or cont_resp.turn.ill_formed,
+                    ),
+                    content_blocks=(mid_resp.content_blocks or []) + (cont_resp.content_blocks or []),
+                    top_logprobs=cont_resp.top_logprobs or mid_resp.top_logprobs,
+                    usage=cont_resp.usage or mid_resp.usage,
+                )
+            if mid_resp.turn.finish_reason == "paused":
+                # Loop hit the cap still paused — the server-side agentic loop
+                # (web_search / code_execution / ...) never completed within
+                # _MAX_PAUSE_ITERS continuations. Rather than fail the whole
+                # request (a 500 loses the partial turn the model DID produce),
+                # degrade gracefully: surface the accumulated content with a
+                # ``pause_turn`` stop reason so the client sees the real pause
+                # signal (GAP 5: _synthesize_stop_reason maps finish="paused"
+                # -> "pause_turn") and the trajectory records the partial turn
+                # rather than dropping it. The client can choose to resume.
+                self.logger.warning(
+                    "[%s] sid=%s pause_turn loop did not complete after %d iters; "
+                    "surfacing partial turn with pause_turn stop reason",
+                    self.log_prefix, sid, pause_iters,
+                )
+            # Strip the pause_loop marker from the body so it doesn't leak into
+            # the recorded trajectory / a later replay.
+            _msgs = mid.body.get("messages") or []
+            if _msgs and _msgs[-1].get("pause_loop"):
+                _msgs[-1].pop("pause_loop", None)
+            _t = mid.translated
+            if _t and _t[-1].get("pause_loop"):
+                _t[-1].pop("pause_loop", None)
             turn = mid_resp.turn
 
             raw_output = (

@@ -55,6 +55,12 @@ def chat_response_to_blocks(response: Any) -> tuple[list[dict], str]:
     content = getattr(msg, "content", None)
     if content:
         blocks.append({"type": "text", "text": content})
+    # NOTE: the Chat Completions API does NOT support server-side hosted tools
+    # (web_search / file_search / code_interpreter / computer) — those are
+    # Responses-API only (per the OpenAI docs). A chat-completions response's
+    # ``tool_calls`` therefore only ever carries ``type:"function"`` client
+    # calls, which is all we read here. Hosted-tool output items are handled on
+    # the Responses path (responses_output_to_blocks); they never reach here.
     for tc in getattr(msg, "tool_calls", None) or []:
         fn = getattr(tc, "function", None)
         name = getattr(fn, "name", None) if fn else None
@@ -67,7 +73,7 @@ def chat_response_to_blocks(response: Any) -> tuple[list[dict], str]:
 
     from anyharness.adapters.downstream.common import _synthesize_stop_reason
     has_tool_use = any(b.get("type") == "tool_use" for b in blocks)
-    stop_reason = _synthesize_stop_reason(has_tool_use, finish in ("length", "max_tokens"))
+    stop_reason = _synthesize_stop_reason(has_tool_use, finish in ("length", "max_tokens"), finish=finish)
     blocks = [block_from_dict(b) for b in blocks]
     return blocks, stop_reason
 

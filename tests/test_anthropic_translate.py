@@ -329,3 +329,52 @@ def test_translate_messages_skips_non_dict():
     """A non-dict entry in the message list is skipped, not crashed."""
     out = _translate_messages(["garbage", {"role": "user", "content": "hi"}], system=None)
     assert out == [{"role": "user", "content": "hi"}]
+
+
+# =========================================================================== #
+# OpenAI hosted-tool items (web_search_call / file_search_call /
+# code_interpreter_call / computer_call) — server-executed, no client round
+# trip. These must NOT be silently dropped on the Responses path: the
+# server-executed call + its result are part of the conversation the model
+# saw, and dropping them loses context on replay (and the trajectory records a
+# turn that never happened). Cross-provider translation is impossible (the
+# search/vector/sandbox backends are OpenAI-private), so the faithful fix is
+# passthrough — preserve the item so the trajectory keeps it.
+# =========================================================================== #
+
+
+def test_responses_output_preserves_hosted_web_search_call():
+    """BUG J: a web_search_call output item must not be dropped — it's a
+    server-executed call whose result (url_citation annotations on the
+    message) the model conditioned on. Preserve it into the blocks so the
+    trajectory records the search happened."""
+    resp = {"status": "completed", "output": [
+        {"type": "web_search_call", "id": "ws_1", "status": "completed",
+         "action": {"type": "search", "query": "Mars rovers"}},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Found it"}]},
+    ]}
+    blocks, _ = responses_output_to_blocks(_AttrView(resp))
+    serialized = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    assert "web_search_call" in serialized, "web_search_call silently dropped from output"
+    assert "Mars rovers" in serialized, "search query dropped"
+
+
+def test_translate_responses_preserves_hosted_web_search_call_input():
+    """BUG I: a web_search_call in the Responses API ``input`` (replayed as
+    history) must survive translation, not be silently dropped — else the
+    replayed conversation is missing the search the model did, and the tree
+    forks (the stored turn had the search, the replay doesn't)."""
+    from anyharness.adapters.downstream.responses import _translate_responses
+    body = {"input": [
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "search Mars"}]},
+        {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Found it"}]},
+    ], "tools": []}
+    translated, _ = _translate_responses(body)
+    blob = "\n".join(str(m.get("content", "")) for m in translated)
+    assert "web_search_call" in blob, "web_search_call input item silently dropped"
+    assert "Found it" in blob  # the assistant text still survives
+

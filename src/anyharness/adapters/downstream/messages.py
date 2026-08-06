@@ -47,12 +47,28 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
                     # ToolMessage: content excluded from == so a blanked
                     # tool_result replay matches the stored real-content node.
                     translated.append(ToolMessage(role="tool", content=flatten_content(b.get("content"))))
+                elif isinstance(b, (dict, WireModel)) and b.get("type") in (
+                    "web_search_tool_result", "web_fetch_tool_result",
+                    "bash_code_execution_tool_result",
+                    "text_editor_code_execution_tool_result",
+                    "code_execution_tool_result",
+                ):
+                    # Server-tool result block (Anthropic-executed, no client
+                    # tool_result round trip). Preserve the paired srvtoolu_ id +
+                    # the result content so the trajectory doesn't lose the
+                    # search/fetch/code output the model saw. flatten_content
+                    # doesn't know the *_result/web_result shapes and would
+                    # return '' — serialize the whole block wholesale, matching
+                    # the assistant-branch handling below (lines ~118).
+                    translated.append(ToolMessage(role="tool",
+                                                 content=wire_dumps(b, ensure_ascii=False),
+                                                 tool_call_id=b.get("tool_use_id") or ""))
                 elif isinstance(b, (dict, WireModel)) and b.get("type") == "text":
                     translated.append({"role": "user", "content": b.get("text", "")})
                 else:
                     translated.append({"role": "user", "content": flatten_content(b)})
         elif role == "assistant":
-            texts, thinkings, sigs, encs, tcs = [], [], [], [], []
+            texts, thinkings, sigs, encs, server_tcs, client_tcs, server_results = [], [], [], [], [], [], []
             blocks = content if isinstance(content, list) else [{"type": "text", "text": flatten_content(content)}]
             for b in blocks:
                 if not isinstance(b, (dict, WireModel)):
@@ -70,9 +86,24 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
                     elif b.get("type") == "redacted_thinking" and not b.get("thinking"):
                         # redacted_thinking without encrypted_content: preserve as JSON
                         texts.append(wire_dumps(b, ensure_ascii=False))
+                elif b.get("type") == "server_tool_use":
+                    # Anthropic-executed (no client tool_result round trip); surface
+                    # as a tool_call. Goes BEFORE client tool_calls in the emitted
+                    # list — Anthropic requires client `tool_use` blocks last in a
+                    # mixed turn (Vercel AI SDK #13013), so server calls lead.
+                    server_tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
                 elif b.get("type") == "tool_use":
-                    # drop the wire-only id; tool_call_dict keeps arguments a dict
-                    tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
+                    client_tcs.append(tool_call_dict(b.get("name", "tool"), b.get("input")))
+                elif b.get("type") in ("web_search_tool_result", "web_fetch_tool_result",
+                                       "bash_code_execution_tool_result",
+                                       "text_editor_code_execution_tool_result",
+                                       "code_execution_tool_result"):
+                    # Server-tool result arrives in the SAME assistant content list
+                    # as its server_tool_use (Anthropic runs the tool mid-turn and
+                    # inlines the result). In hub/OpenAI shape a result is a
+                    # role:tool message that follows the assistant turn, paired by
+                    # tool_use_id. Collect + emit after the assistant message.
+                    server_results.append(b)
             mo: dict[str, Any] = {"role": "assistant", "content": "".join(texts)}
             if thinkings:
                 mo["reasoning_content"] = "".join(thinkings)
@@ -83,12 +114,40 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
                 mo["thinking_signature"] = "".join(sigs)
             if encs:
                 mo["thinking_encrypted_content"] = "".join(encs)
+            tcs = server_tcs + client_tcs  # server calls first, client calls last
             if tcs:
                 mo["tool_calls"] = tcs
             translated.append(mo)
+            # Server-tool results collected from the assistant content list
+            # (Anthropic inlines them mid-turn) are emitted as role:tool
+            # messages following the assistant turn, paired by srvtoolu_ id —
+            # the hub/OpenAI shape for a tool result. Serialize the whole
+            # result block (flatten_content doesn't know web_result/_result
+            # shapes and would drop them); wire_dumps keeps every field so the
+            # trajectory preserves the search/fetch output the model saw.
+            for b in server_results:
+                translated.append(ToolMessage(
+                    role="tool",
+                    content=wire_dumps(b, ensure_ascii=False),
+                    tool_call_id=b.get("tool_use_id") or "",
+                ))
         elif role == "system":
             translated.append({"role": "system", "content": flatten_content(content)})
     return translated
+
+
+# Anthropic server-side (provider-executed) tool CALL names. The matching
+# result block types differ from the call name (``web_search`` ->
+# ``web_search_tool_result``; ``code_execution`` -> ``bash_code_execution_tool_result``
+# / ``text_editor_code_execution_tool_result``), so classify a call as a server
+# call by its NAME. These are the GA + beta server tools; a name not in this set
+# is treated as a client function tool. (computer / text_editor are CLIENT-side
+# despite the beta header — Anthropic only defines the schema, the app runs them
+# — so they are intentionally NOT here.)
+_SERVER_TOOL_CALL_NAMES: frozenset[str] = frozenset({
+    "web_search", "web_fetch", "code_execution", "advisor",
+    "tool_search", "mcp_connector",
+})
 
 
 def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str | None]:
@@ -112,6 +171,17 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
       consumed by the following tool messages in the same order.
     * consecutive same-role messages must be merged into one message with
       multiple content blocks.
+
+    Server-side tools (``web_search`` / ``code_execution`` / ``web_fetch`` / ...):
+    the hub carries a server-tool call as a ``tool_call`` (id dropped) and its
+    result as a ``role:tool`` message whose ``content`` is the wire-dumped
+    Anthropic ``*_tool_result`` block (carrying the real ``srvtoolu_`` id +
+    ``encrypted_content``). Reversing to Anthropic shape must re-emit the call
+    as a ``server_tool_use`` block with the REAL id (recovered from the paired
+    result's ``tool_use_id``) and INLINE the result block into the same
+    assistant content list — NOT as a client ``tool_result``. A client
+    ``tool_result`` for a server tool would break the ``encrypted_content``
+    contract and a real Anthropic upstream returns 400.
     """
     system_parts: list[str] = []
     msgs: list[dict] = []
@@ -119,6 +189,28 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
     # with the tool messages that follow it.
     pending_ids: list[str] = []
     counter = 0
+
+    # Pre-scan: identify which role:tool messages are server-tool results.
+    # A server result's content is the wire-dumped Anthropic ``*_tool_result``
+    # block (a JSON object whose ``type`` ends in ``_tool_result``), carrying
+    # the real srvtoolu_ id in ``tool_use_id``. We pair each server result back
+    # to its server tool_call POSITIONALLY (Anthropic emits calls + results in
+    # the same order), so we track the per-message-index result block + id.
+    server_results_by_msg_idx: dict[int, dict] = {}
+    for i, m in enumerate(translated):
+        if not isinstance(m, (dict, WireModel)) or m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            block = json.loads(content)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(block, dict) and isinstance(block.get("type"), str) \
+                and block.get("type", "").endswith("_tool_result") \
+                and isinstance(block.get("tool_use_id"), str):
+            server_results_by_msg_idx[i] = block
 
     def _append(role: str, blocks: list[dict]) -> None:
         """Append blocks, merging into the previous message when the role repeats."""
@@ -129,7 +221,13 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
         else:
             msgs.append({"role": role, "content": blocks})
 
-    for m in translated:
+    # server tool_calls emitted by the most recent assistant turn that still
+    # await their result block (paired positionally with the following server
+    # results). Each entry is the call's (name, input); the id is recovered
+    # from the matching result's tool_use_id.
+    pending_server_calls: list[tuple[str, dict]] = []
+
+    for i, m in enumerate(translated):
         if not isinstance(m, (dict, WireModel)):
             continue
         role = m.get("role")
@@ -138,7 +236,30 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
             if text:
                 system_parts.append(text)
         elif role == "tool":
-            # Anthropic carries tool results as a user-role tool_result block.
+            if i in server_results_by_msg_idx:
+                # Server-tool result: inline it into the PRECEDING assistant
+                # message's content (its real Anthropic shape), paired to the
+                # next pending server call by the result's real srvtoolu_ id.
+                block = server_results_by_msg_idx[i]
+                if pending_server_calls:
+                    _name, _input = pending_server_calls.pop(0)
+                # Find the server_tool_use block we just emitted (the last
+                # assistant block whose type is server_tool_use) and set its
+                # id to the real srvtoolu_ id, then append the result block.
+                if msgs and msgs[-1].get("role") == "assistant":
+                    asst_blocks = msgs[-1]["content"]
+                    stu = None
+                    for b in reversed(asst_blocks):
+                        if isinstance(b, dict) and b.get("type") == "server_tool_use" \
+                                and not b.get("id"):
+                            stu = b
+                            break
+                    if stu is not None:
+                        stu["id"] = block.get("tool_use_id") or stu.get("id") or ""
+                    asst_blocks.append(block)
+                continue
+            # Client tool result: a user-role tool_result block, paired by id
+            # to a preceding client tool_use.
             tool_use_id = pending_ids.pop(0) if pending_ids else f"call_{counter}"
             if not pending_ids:
                 counter += 1
@@ -156,6 +277,7 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
             if text:
                 blocks.append({"type": "text", "text": text})
             pending_ids = []
+            pending_server_calls = []
             for tc in (m.get("tool_calls") or []):
                 if not isinstance(tc, (dict, WireModel)):
                     continue
@@ -164,13 +286,40 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
                 if isinstance(args, str):
                     from anyharness.adapters.downstream.tools import parse_tool_args
                     args = parse_tool_args(args)
+                tname = fn.get("name", "tool")
+                # A server-tool call (no real id on the hub path; recovered
+                # from the paired result block's tool_use_id below). We detect
+                # it by checking whether a following server result exists —
+                # tracked via pending_server_calls, drained one-per-result.
+                # Heuristic: the call is a server call iff its result arrives
+                # as a server *_tool_result block (pre-scanned). Since calls +
+                # results pair positionally, we tentatively mark EVERY call as
+                # a candidate and let the result path decide. To avoid
+                # mis-classifying a client call whose result happens to follow,
+                # we classify by name against the known server-tool result
+                # types below; here we just emit and let pairing sort it.
+                # Simpler + robust: emit as server_tool_use when a server
+                # result follows this call positionally. We can't see ahead
+                # cheaply, so classify by name against the known server tool
+                # name set derived from the pre-scan.
+                if tname in _SERVER_TOOL_CALL_NAMES:
+                    # Server tool call: emit as server_tool_use; the real id is
+                    # back-filled from the paired result block's tool_use_id.
+                    pending_server_calls.append((tname, args if isinstance(args, dict) else {}))
+                    blocks.append({
+                        "type": "server_tool_use",
+                        "id": "",  # back-filled from the paired result's tool_use_id
+                        "name": tname,
+                        "input": args if isinstance(args, dict) else {},
+                    })
+                    continue
                 tid = tc.get("id") or f"call_{counter}"
                 counter += 1
                 pending_ids.append(tid)
                 blocks.append({
                     "type": "tool_use",
                     "id": tid,
-                    "name": fn.get("name", "tool"),
+                    "name": tname,
                     "input": args if isinstance(args, dict) else {},
                 })
             # An assistant turn must be non-empty to be a legal Anthropic message.
@@ -187,12 +336,21 @@ def hub_to_anthropic_messages(translated: list[dict]) -> tuple[list[dict], str |
 
 
 def chat_tools_to_anthropic_tools(tools_schema: list[dict] | None) -> list[dict] | None:
-    """Inverse of :func:`_tools_to_chat_tools`: OpenAI function tools -> Anthropic tools."""
+    """Inverse of :func:`_tools_to_chat_tools`: OpenAI/hub function tools -> Anthropic tools.
+
+    Server-side tool definitions (``type`` other than ``"function"``) pass
+    through verbatim — they are already in their provider-native Anthropic shape
+    (``{type:"web_search_20250305", name, max_uses, ...}``) and must not be
+    re-wrapped as a client ``{name, description, input_schema}`` function tool.
+    """
     if not tools_schema:
         return None
     out: list[dict] = []
     for t in tools_schema:
         if not isinstance(t, (dict, WireModel)):
+            continue
+        if _is_server_tool_def(t):
+            out.append(to_wire(t))  # passthrough verbatim
             continue
         fn = t.get("function") if "function" in t else t
         if not isinstance(fn, dict) or not fn.get("name"):
@@ -206,13 +364,45 @@ def chat_tools_to_anthropic_tools(tools_schema: list[dict] | None) -> list[dict]
     return out or None
 
 
+def _is_server_tool_def(t: Any) -> bool:
+    """True if ``t`` is a server-side / built-in tool definition (Anthropic-
+    executed: web_search / code_execution / web_fetch / mcp_toolset / computer /
+    text_editor / tool_search / advisor / memory), NOT a client function tool.
+
+    Discriminator: a non-empty ``type`` that is NOT ``"function"``. Anthropic
+    function tools have no ``type`` key (just name/description/input_schema);
+    OpenAI function tools have ``type == "function"``. Server tools carry a
+    dated type string (``web_search_20250305``) or a bare one (``mcp_toolset``).
+
+    Server tools are provider-private capabilities — they cannot be normalized
+    to a client ``{type:function}`` envelope (that would tell the model the tool
+    is client-executed and drop provider-private params like ``max_uses`` /
+    ``allowed_domains`` / ``vector_store_ids``). They pass through verbatim to
+    the owning provider. See the server-tools passthrough-vs-translation note.
+    """
+    tt = t.get("type") if isinstance(t, (dict, WireModel)) else None
+    return bool(tt) and tt != "function"
+
+
 def _tools_to_chat_tools(anth_tools: list[dict] | None) -> list[dict] | None:
-    """Convert Anthropic tools to tokenizer chat-template tool schema."""
+    """Convert Anthropic tools to tokenizer chat-template tool schema.
+
+    Server-side / built-in tool definitions (``type`` other than ``"function"``)
+    pass through VERBATIM — they are provider-private capabilities the chat
+    template / upstream server consumes as-is, not client function tools. Only
+    plain function tools (``{name, description, input_schema}``, no ``type``)
+    are normalized to the OpenAI ``{type:function, function:{...}}`` envelope.
+    """
     if not anth_tools:
         return None
     ts: list[dict] = []
     for t in anth_tools:
-        if not isinstance(t, (dict, WireModel)) or "name" not in t:
+        if not isinstance(t, (dict, WireModel)):
+            continue
+        if _is_server_tool_def(t):
+            ts.append(to_wire(t))  # passthrough: keep type discriminator + params
+            continue
+        if "name" not in t:
             continue
         ts.append(
             {
@@ -257,7 +447,7 @@ def _build_reply_parts(
         blocks.append({"type": "text", "text": ""})
 
     from anyharness.adapters.downstream.common import _synthesize_stop_reason
-    stop_reason = _synthesize_stop_reason(bool(parsed.tool_uses), finish == "length")
+    stop_reason = _synthesize_stop_reason(bool(parsed.tool_uses), finish == "length", finish=finish)
 
     manager_message: dict[str, Any] = {"role": "assistant", "content": parsed.text or ""}
     if parsed.reasoning:
@@ -284,6 +474,64 @@ def _render_response(body: dict, blocks: list[dict], stop_reason: str, in_tok: i
     }
 
 
+def _stream_block_events(blocks: list[dict]) -> list[tuple[str, dict]]:
+    """Yield the Anthropic Messages SSE events for a list of content blocks, as
+    ``(event_type, data)`` tuples (pure — no I/O). ``_render_stream`` dispatches
+    these; tests assert on the sequence directly.
+
+    Block framing per Anthropic:
+
+    * ``text`` / ``thinking``: ``content_block_start`` (empty) +
+      ``content_block_delta`` (full text/thinking) + ``content_block_stop``.
+    * ``tool_use`` / ``server_tool_use``: ``content_block_start`` carrying
+      ``{type, id, name, input:{}}`` + ``content_block_delta`` with
+      ``input_json_delta`` (the full input JSON) + ``content_block_stop``.
+      ``server_tool_use`` keeps its type (NOT coerced to a client ``tool_use``
+      the client would try to execute) — Anthropic streams server_tool_use with
+      ``input_json_delta`` exactly like a client tool_use.
+    * ``*_tool_result`` (server-tool result): a SINGLE ``content_block_start``
+      carrying the FULL result block + ``content_block_stop``, with NO delta —
+      Anthropic sends result blocks complete in one event.
+    """
+    events: list[tuple[str, dict]] = []
+    for idx, block in enumerate(blocks):
+        bt = block.get("type") if isinstance(block, (dict, WireModel)) else None
+        if bt == "thinking":
+            start = {"type": "thinking", "thinking": ""}
+            delta = {"type": "thinking_delta", "thinking": block.get("thinking", "")}
+            events.append(("content_block_start", {"type": "content_block_start", "index": idx, "content_block": start}))
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": delta}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        elif bt == "text":
+            start = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": block.get("text", "")}
+            events.append(("content_block_start", {"type": "content_block_start", "index": idx, "content_block": start}))
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": delta}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        elif bt in ("tool_use", "server_tool_use"):
+            # server_tool_use keeps its own type; only the delta framing is shared.
+            start = {"type": bt, "id": block.get("id", ""), "name": block.get("name", "tool"), "input": {}}
+            delta = {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block.get("input") or {}, ensure_ascii=False),
+            }
+            events.append(("content_block_start", {"type": "content_block_start", "index": idx, "content_block": start}))
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": delta}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        elif isinstance(bt, str) and bt.endswith("_tool_result"):
+            # Server-tool result: arrives complete, no deltas.
+            events.append(("content_block_start", {"type": "content_block_start", "index": idx, "content_block": to_wire(block)}))
+            events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        else:
+            # Unknown block: pass it through as a single content_block_start so
+            # nothing is silently dropped (mirrors the non-stream path's
+            # JSON-preserve fallback).
+            if isinstance(block, (dict, WireModel)):
+                events.append(("content_block_start", {"type": "content_block_start", "index": idx, "content_block": to_wire(block)}))
+                events.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+    return events
+
+
 async def _render_stream(request, blocks, stop_reason, in_tok, out_tok) -> web.StreamResponse:
     """Stream blocks back as an Anthropic Messages SSE response: message_start,
     (content_block_start, content_block_delta, content_block_stop)*N,
@@ -307,24 +555,8 @@ async def _render_stream(request, blocks, stop_reason, in_tok, out_tok) -> web.S
     }
     await sse.send_event_raw("message_start", ms_data)
 
-    for idx, block in enumerate(blocks):
-        bt = block["type"]
-        if bt == "thinking":
-            start = {"type": "thinking", "thinking": ""}
-            delta = {"type": "thinking_delta", "thinking": block["thinking"]}
-        elif bt == "text":
-            start = {"type": "text", "text": ""}
-            delta = {"type": "text_delta", "text": block["text"]}
-        else:  # tool_use
-            start = {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}
-            delta = {
-                "type": "input_json_delta",
-                "partial_json": json.dumps(block["input"], ensure_ascii=False),
-            }
-
-        await sse.send_event_raw("content_block_start", {"type": "content_block_start", "index": idx, "content_block": start})
-        await sse.send_event_raw("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": delta})
-        await sse.send_event_raw("content_block_stop", {"type": "content_block_stop", "index": idx})
+    for event_type, data in _stream_block_events(blocks):
+        await sse.send_event_raw(event_type, data)
 
     md_data = {
         "type": "message_delta",
@@ -446,5 +678,6 @@ __all__ = [
     "_tools_to_chat_tools",
     "chat_tools_to_anthropic_tools",
     "hub_to_anthropic_messages",
+    "_stream_block_events",
     "_translate_messages",
 ]

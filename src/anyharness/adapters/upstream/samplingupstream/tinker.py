@@ -43,6 +43,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _INITIAL_RETRY_DELAY,
     _MAX_RETRY_DELAY,
     _RETRY_DELAY_RAMP,
+    _retry_transient,
 )
 
 if TYPE_CHECKING:
@@ -194,27 +195,39 @@ async def call_tinker_sample(
         seq_id = sid_state.get("seq_id", 0)
         sid_state["seq_id"] = seq_id + 1
 
-    async with _upstream_session(cfg.retrieve_timeout) as sess:
-        jwt = await _tinker_get_jwt(sess, base, cfg.api_key or "",
-                                    adapter._tinker_state, getattr(adapter, "_tinker_jwt_lock", None))
-        ssid = await _tinker_get_sampling_session(sess, base, jwt, adapter._tinker_state, sid_state)
-        hdr = {**_TINKER_STAINLESS_HEADERS, "x-api-key": jwt,
-               "x-tinker-sampling-backpressure": "1",
-               "x-idempotency-key": f"stainless-python-retry-{uuid.uuid4().hex}",
-               "x-stainless-retry-count": "0", "x-stainless-read-timeout": "60"}
-        payload = _build_asample_payload(prompt_ids, sp, ssid, seq_id, cfg, chunks=chunks)
-        async with sess.post(f"{base}/asample", json=to_wire(payload), headers=hdr) as r:
-            if r.status >= 400:
-                text = await r.text()
-                logger.warning(
-                    "[%s] sid=%s tinker asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
-                )
-                raise RuntimeError(f"tinker asample {r.status}: {text[:400]}")
-            submit = await r.json(content_type=None)
-        rid = submit.get("request_id")
-        if not rid:
-            raise RuntimeError(f"tinker asample returned no request_id: {str(submit)[:200]}")
-        data = await _tinker_retrieve_future(sess, base, hdr, rid, adapter=adapter, session_id=session_id)
+    async def _attempt_tinker() -> dict:
+        """One full tinker attempt: JWT + sampling-session + asample + retrieve.
+
+        seq_id is claimed ONCE before this (see the lock block above), so a retry
+        reuses the same seq_id — no gap. Each attempt also mints a fresh
+        x-idempotency-key (tinker dedupes server-side), so a retry that reaches
+        the server after a partial failure is safe. Transient network errors
+        propagate to _retry_transient; >=400 raises RuntimeError (NOT retried)."""
+        async with _upstream_session(cfg.retrieve_timeout) as sess:
+            jwt = await _tinker_get_jwt(sess, base, cfg.api_key or "",
+                                        adapter._tinker_state, getattr(adapter, "_tinker_jwt_lock", None))
+            ssid = await _tinker_get_sampling_session(sess, base, jwt, adapter._tinker_state, sid_state)
+            hdr = {**_TINKER_STAINLESS_HEADERS, "x-api-key": jwt,
+                   "x-tinker-sampling-backpressure": "1",
+                   "x-idempotency-key": f"stainless-python-retry-{uuid.uuid4().hex}",
+                   "x-stainless-retry-count": "0", "x-stainless-read-timeout": "60"}
+            payload = _build_asample_payload(prompt_ids, sp, ssid, seq_id, cfg, chunks=chunks)
+            async with sess.post(f"{base}/asample", json=to_wire(payload), headers=hdr) as r:
+                if r.status >= 400:
+                    text = await r.text()
+                    logger.warning(
+                        "[%s] sid=%s tinker asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
+                    )
+                    raise RuntimeError(f"tinker asample {r.status}: {text[:400]}")
+                submit = await r.json(content_type=None)
+            rid = submit.get("request_id")
+            if not rid:
+                raise RuntimeError(f"tinker asample returned no request_id: {str(submit)[:200]}")
+            return await _tinker_retrieve_future(sess, base, hdr, rid, adapter=adapter, session_id=session_id)
+
+    data = await _retry_transient(
+        _attempt_tinker, label="tinker asample", adapter=adapter, session_id=session_id,
+    )
 
     output_ids, output_log_probs, finish = _decode_sequences(data, adapter, session_id, "tinker")
     return TurnRecord(

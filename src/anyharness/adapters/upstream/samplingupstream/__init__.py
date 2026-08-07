@@ -24,6 +24,9 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _INITIAL_RETRY_DELAY,
     _MAX_RETRY_DELAY,
     _RETRY_DELAY_RAMP,
+    _retry_transient,
+    _is_transient_network_error,
+    _UPSTREAM_TRANSIENT_MAX_ATTEMPTS,
 )
 from anyharness.adapters.upstream.samplingupstream.sglang import (
     SglangUpstream,

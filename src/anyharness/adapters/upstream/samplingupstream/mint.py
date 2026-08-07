@@ -38,6 +38,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _INITIAL_RETRY_DELAY,
     _MAX_RETRY_DELAY,
     _RETRY_DELAY_RAMP,
+    _retry_transient,
 )
 
 if TYPE_CHECKING:
@@ -160,25 +161,37 @@ async def call_mint_sample(
         headers["authorization"] = f"Bearer {api_key}"
         headers["x-api-key"] = api_key
 
-    async with _upstream_session(cfg.retrieve_timeout) as sess:
-        ssid = await _mint_get_session(sess, base, api_key, adapter._mint_state, sid_state)
-        asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
-        payload = _build_asample_payload(prompt_ids, sp, ssid, seq_id, cfg, chunks=chunks)
-        async with sess.post(f"{base}/api/v1/asample", json=to_wire(payload), headers=asample_hdr) as r:
-            if r.status >= 400:
-                text = await r.text()
-                logger.warning(
-                    "[%s] sid=%s mint asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
-                )
-                raise RuntimeError(f"mint asample {r.status}: {text[:400]}")
-            submit = await r.json(content_type=None)
-        request_id = submit.get("request_id")
-        if not request_id:
-            raise RuntimeError(f"mint asample returned no request_id: {str(submit)[:200]}")
+    async def _attempt() -> dict:
+        """One full mint attempt: session setup + asample submit + retrieve_future.
 
-        data = await _mint_retrieve_future(
-            sess, base, headers, request_id, adapter=adapter, session_id=session_id
-        )
+        seq_id is claimed ONCE before this (see the lock block above), so a
+        retry reuses the same seq_id — no gap in the tinker protocol's sequence
+        contract. Transient network errors (node 000 -> ClientError, hung read
+        -> TimeoutError) propagate to _retry_transient, which rides out a flaky
+        node; >=400 raises RuntimeError (NOT retried — carries the gateway's
+        verdict). Sampling is read-only, so re-running is safe."""
+        async with _upstream_session(cfg.retrieve_timeout) as sess:
+            ssid = await _mint_get_session(sess, base, api_key, adapter._mint_state, sid_state)
+            asample_hdr = {**headers, "x-tinker-sampling-backpressure": "1"}
+            payload = _build_asample_payload(prompt_ids, sp, ssid, seq_id, cfg, chunks=chunks)
+            async with sess.post(f"{base}/api/v1/asample", json=to_wire(payload), headers=asample_hdr) as r:
+                if r.status >= 400:
+                    text = await r.text()
+                    logger.warning(
+                        "[%s] sid=%s mint asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
+                    )
+                    raise RuntimeError(f"mint asample {r.status}: {text[:400]}")
+                submit = await r.json(content_type=None)
+            request_id = submit.get("request_id")
+            if not request_id:
+                raise RuntimeError(f"mint asample returned no request_id: {str(submit)[:200]}")
+            return await _mint_retrieve_future(
+                sess, base, headers, request_id, adapter=adapter, session_id=session_id
+            )
+
+    data = await _retry_transient(
+        _attempt, label="mint asample", adapter=adapter, session_id=session_id,
+    )
 
     output_ids, output_log_probs, finish = _decode_sequences(data, adapter, session_id, "mint")
     return TurnRecord(

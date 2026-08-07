@@ -57,6 +57,8 @@ from anyharness.adapters.upstream import (
     call_completions,
     call_mint_sample,
     call_tinker_sample,
+    _retry_transient,
+    _is_transient_network_error,
     # Anthropic-messages response parsers (serverupstream owns them now; the
     # bare-name calls in _call_messages_upstream below must resolve at module
     # scope — importing them here fixes the latent NameError where the messages
@@ -734,7 +736,12 @@ class BaseAdapter:
             }
         else:
             upstream_headers = {"Content-Type": "application/json", **_auth}
-        try:
+
+        async def _post_once() -> tuple[str, str, int, int, list[dict]]:
+            """One upstream POST + parse. Transient network errors (node down ->
+            ClientError/TimeoutError) propagate so _retry_transient rides out a
+            flaky upstream; >=400 raises RuntimeError (NOT retried — carries the
+            server's verdict)."""
             async with _upstream_session(self.config.messages.retrieve_timeout) as sess:
                 async with sess.post(
                     f"{upstream}/v1/messages",
@@ -752,10 +759,14 @@ class BaseAdapter:
                         )
                         raise RuntimeError(f"messages upstream {r.status}: {detail[:400]}")
                     if want_stream and r.headers.get("Content-Type", "").startswith("text/event-stream"):
-                        text, finish_reason, usage_in, usage_out, content_blocks = await _consume_messages_sse(r)
-                    else:
-                        data = await r.json(content_type=None)
-                        text, finish_reason, usage_in, usage_out, content_blocks = _parse_messages_json(data)
+                        return await _consume_messages_sse(r)
+                    data = await r.json(content_type=None)
+                    return _parse_messages_json(data)
+
+        try:
+            text, finish_reason, usage_in, usage_out, content_blocks = await _retry_transient(
+                _post_once, label="messages upstream", adapter=self, session_id=session_id,
+            )
         except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.debug(
                 "[%s] sid=%s messages upstream aborted: %s",
@@ -855,14 +866,18 @@ class BaseAdapter:
         extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
-        # session built via _upstream_session below
-        try:
+        async def _post_once_chat() -> dict:
             async with _upstream_session(cfg.retrieve_timeout) as sess:
                 async with sess.post(f"{base_url}/chat/completions", json=to_wire(payload), headers=headers) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
                         raise RuntimeError(f"chat upstream {resp.status}: {text[:400]}")
-                    data = await resp.json(content_type=None)
+                    return await resp.json(content_type=None)
+
+        try:
+            data = await _retry_transient(
+                _post_once_chat, label="chat upstream", adapter=self, session_id=session_id,
+            )
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             self.logger.warning("[%s] sid=%s chat upstream failed: %s", self.log_prefix, session_id, exc)
             raise
@@ -967,13 +982,17 @@ class BaseAdapter:
         extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
         headers.update(extra)
 
-        # session built via _upstream_session below
-        async with _upstream_session(cfg.retrieve_timeout) as sess:
-            async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
-                if resp.status >= 400:
-                    text = await resp.text()
-                    raise RuntimeError(f"responses upstream {resp.status}: {text[:400]}")
-                data = await resp.json(content_type=None)
+        async def _post_once_responses() -> dict:
+            async with _upstream_session(cfg.retrieve_timeout) as sess:
+                async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
+                    if resp.status >= 400:
+                        text = await resp.text()
+                        raise RuntimeError(f"responses upstream {resp.status}: {text[:400]}")
+                    return await resp.json(content_type=None)
+
+        data = await _retry_transient(
+            _post_once_responses, label="responses upstream", adapter=self, session_id=session_id,
+        )
 
         response = _AttrView(data)
         blocks, stop_reason = responses_output_to_blocks(response)

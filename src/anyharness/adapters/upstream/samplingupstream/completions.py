@@ -19,6 +19,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     SamplingParams,
     SamplingResult,
     _DelegatingSamplingUpstream,
+    _retry_transient,
 )
 
 if TYPE_CHECKING:
@@ -204,18 +205,22 @@ async def call_completions(
         headers["Authorization"] = f"Bearer {api_key}"
     extra = {k: v for k, v in _auth.items() if k.lower() not in ("authorization",)}
     headers.update(extra)
-    # session built via _upstream_session
 
-    async with _upstream_session(cfg.retrieve_timeout) as sess:
-        async with sess.post(f"{base_url}/completions", json=payload, headers=headers) as r:
-            if r.status >= 400:
-                text = await r.text()
-                logger.warning(
-                    "[%s] sid=%s completions upstream %d: %.200s",
-                    adapter.log_prefix, session_id, r.status, text,
-                )
-                raise RuntimeError(f"completions upstream {r.status}: {text[:400]}")
-            data = await r.json(content_type=None)
+    async def _post_once_completions() -> dict:
+        async with _upstream_session(cfg.retrieve_timeout) as sess:
+            async with sess.post(f"{base_url}/completions", json=payload, headers=headers) as r:
+                if r.status >= 400:
+                    text = await r.text()
+                    logger.warning(
+                        "[%s] sid=%s completions upstream %d: %.200s",
+                        adapter.log_prefix, session_id, r.status, text,
+                    )
+                    raise RuntimeError(f"completions upstream {r.status}: {text[:400]}")
+                return await r.json(content_type=None)
+
+    data = await _retry_transient(
+        _post_once_completions, label="completions upstream", adapter=adapter, session_id=session_id,
+    )
 
     choice = (data.get("choices") or [{}])[0]
     # Output-side TITO: ids come from the server's own choice.token_ids, and

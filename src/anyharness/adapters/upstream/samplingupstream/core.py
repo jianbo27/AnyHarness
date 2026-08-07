@@ -14,6 +14,7 @@ keep the runtime edge midstream -> samplingupstream (not the reverse).
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import logging
 from typing import TYPE_CHECKING, Any
@@ -317,6 +318,84 @@ _INITIAL_RETRY_DELAY = 0.5  # seconds
 _MAX_RETRY_DELAY = 5.0       # seconds
 _RETRY_DELAY_RAMP = 1.5      # delay *= ramp each iteration, capped at max
 
+# cap on transient-retry attempts across all upstream POSTs. A flaky/shared
+# node (e.g. an AReaL-MinT test backend that goes 000 for tens of seconds then
+# recovers) should not turn a single turn into an unbounded retry storm; this
+# bounds it so a genuinely-down node surfaces as an error within the turn
+# budget rather than looping forever. 8 attempts at the ramp above = ~13s of
+# backoff worst case, well under the per-turn retrieve_timeout.
+_UPSTREAM_TRANSIENT_MAX_ATTEMPTS = 8
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """True for network-level transient errors worth retrying: a flaky or
+    briefly-down upstream node returns these (connection refused / reset /
+    DNS / read timeout), distinct from a real HTTP error (>=400 -> RuntimeError
+    raised by the per-mode paths, which is NOT retried — it carries the server's
+    verdict, not a transient outage).
+
+    aiohttp.ClientError covers ClientConnectorError (node down -> 000),
+    ServerDisconnectedError, ClientOSError (the [WinError 64] tunnel-drop
+    case). asyncio.TimeoutError covers a hung read. OSError is the base of
+    ConnectionResetError and the WinError variants that surface before aiohttp
+    wraps them.
+    """
+    import aiohttp
+    if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+        return True
+    # RuntimeError is raised by the paths on >=400 statuses — NOT transient.
+    return False
+
+
+async def _retry_transient(
+    fn,
+    *,
+    label: str,
+    adapter: "BaseAdapter | None",
+    session_id: str | None,
+    max_attempts: int = _UPSTREAM_TRANSIENT_MAX_ATTEMPTS,
+) -> Any:
+    """Call ``fn()`` (an async zero-arg callable doing one upstream POST +
+    parse). On a transient network error (``_is_transient_network_error``),
+    back off (``_INITIAL_RETRY_DELAY``..``_MAX_RETRY_DELAY`` ramp) and retry up
+    to ``max_attempts``; a non-transient error (RuntimeError on >=400, or
+    CancelledError) propagates immediately so the caller / client sees the real
+    failure rather than a masked retry-exhausted error.
+
+    Used by the per-mode ``_call_*_upstream`` paths (messages/chat/responses/
+    completions/mint/tinker) so a briefly-down upstream node does not 500 the
+    whole agent turn — the adapter rides out the outage and resumes once the
+    node recovers. ``fn`` must be idempotent to re-run: sampling is read-only
+    (no side effects on the upstream), and mint/tinker's seq_id is claimed
+    once before the retry-wrapped POST so a retry reuses the same seq_id (no
+    gap in the tinker protocol's sequence contract).
+    """
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+    delay = _INITIAL_RETRY_DELAY
+    last_exc: BaseException | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await fn()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 — classified below
+            if not _is_transient_network_error(exc):
+                raise
+            last_exc = exc
+            if attempt >= max_attempts:
+                break
+            if adapter is not None:
+                adapter.logger.warning(
+                    "[%s] sid=%s %s transient upstream error (attempt %d/%d): %s; retrying in %.1fs",
+                    getattr(adapter, "log_prefix", "adapter"), session_id, label,
+                    attempt, max_attempts, type(exc).__name__, delay,
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * _RETRY_DELAY_RAMP, _MAX_RETRY_DELAY)
+    assert last_exc is not None
+    raise last_exc
+
 
 def _upstream_session(retrieve_timeout: float) -> "aiohttp.ClientSession":
     """Build an aiohttp ClientSession with the unified timeout pattern.
@@ -344,6 +423,8 @@ __all__ = [
     "_TINKER_SDK_VERSION",
     "_TINKER_STAINLESS_HEADERS",
     "_TINKER_JWT_REFRESH_SECS",
+    "_retry_transient",
+    "_is_transient_network_error",
 ]
 
 

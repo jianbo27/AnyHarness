@@ -27,6 +27,8 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _retry_transient,
     _is_transient_network_error,
     _UPSTREAM_TRANSIENT_MAX_ATTEMPTS,
+    UpstreamServerError,
+    _raise_for_upstream_status,
 )
 from anyharness.adapters.upstream.samplingupstream.sglang import (
     SglangUpstream,

@@ -20,6 +20,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     SamplingResult,
     _DelegatingSamplingUpstream,
     _retry_transient,
+    _raise_for_upstream_status,
 )
 
 if TYPE_CHECKING:
@@ -215,7 +216,7 @@ async def call_completions(
                         "[%s] sid=%s completions upstream %d: %.200s",
                         adapter.log_prefix, session_id, r.status, text,
                     )
-                    raise RuntimeError(f"completions upstream {r.status}: {text[:400]}")
+                    _raise_for_upstream_status("completions upstream", r.status, text)
                 return await r.json(content_type=None)
 
     data = await _retry_transient(

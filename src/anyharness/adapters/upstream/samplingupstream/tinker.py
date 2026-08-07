@@ -44,6 +44,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _MAX_RETRY_DELAY,
     _RETRY_DELAY_RAMP,
     _retry_transient,
+    _raise_for_upstream_status,
 )
 
 if TYPE_CHECKING:
@@ -150,13 +151,13 @@ async def _tinker_get_sampling_session(
         "tags": [], "user_metadata": {}, "sdk_version": _TINKER_SDK_VERSION,
         "project_id": None, "type": "create_session"}, headers=jwt_hdr) as r:
         if r.status >= 400:
-            raise RuntimeError(f"tinker create_session {r.status}: {(await r.text())[:300]}")
+            _raise_for_upstream_status("tinker create_session", r.status, await r.text())
         session_id = (await r.json(content_type=None))["session_id"]
     # 4. create_sampling_session -> sampling_session_id (<session_id>:sample:<seq>)
     css_body = _build_sampling_session_body(session_id, cfg_state)
     async with sess.post(f"{base}/create_sampling_session", json=css_body, headers=jwt_hdr) as r:
         if r.status >= 400:
-            raise RuntimeError(f"tinker create_sampling_session {r.status}: {(await r.text())[:300]}")
+            _raise_for_upstream_status("tinker create_sampling_session", r.status, await r.text())
         ssid = (await r.json(content_type=None))["sampling_session_id"]
     sid_state["sampling_session_id"] = ssid
     return ssid
@@ -218,7 +219,7 @@ async def call_tinker_sample(
                     logger.warning(
                         "[%s] sid=%s tinker asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
                     )
-                    raise RuntimeError(f"tinker asample {r.status}: {text[:400]}")
+                    _raise_for_upstream_status("tinker asample", r.status, text)
                 submit = await r.json(content_type=None)
             rid = submit.get("request_id")
             if not rid:
@@ -267,7 +268,7 @@ async def _tinker_retrieve_future(
         ) as r:
             if r.status >= 400:
                 text = await r.text()
-                raise RuntimeError(f"tinker retrieve_future {r.status}: {text[:400]}")
+                _raise_for_upstream_status("tinker retrieve_future", r.status, text)
             data = await r.json(content_type=None)
         if data.get("sequences"):
             return data

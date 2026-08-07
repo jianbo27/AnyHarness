@@ -59,6 +59,8 @@ from anyharness.adapters.upstream import (
     call_tinker_sample,
     _retry_transient,
     _is_transient_network_error,
+    _raise_for_upstream_status,
+    UpstreamServerError,
     # Anthropic-messages response parsers (serverupstream owns them now; the
     # bare-name calls in _call_messages_upstream below must resolve at module
     # scope — importing them here fixes the latent NameError where the messages
@@ -757,7 +759,7 @@ class BaseAdapter:
                             r.status,
                             detail,
                         )
-                        raise RuntimeError(f"messages upstream {r.status}: {detail[:400]}")
+                        _raise_for_upstream_status("messages upstream", r.status, detail)
                     if want_stream and r.headers.get("Content-Type", "").startswith("text/event-stream"):
                         return await _consume_messages_sse(r)
                     data = await r.json(content_type=None)
@@ -871,7 +873,7 @@ class BaseAdapter:
                 async with sess.post(f"{base_url}/chat/completions", json=to_wire(payload), headers=headers) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
-                        raise RuntimeError(f"chat upstream {resp.status}: {text[:400]}")
+                        _raise_for_upstream_status("chat upstream", resp.status, text)
                     return await resp.json(content_type=None)
 
         try:
@@ -987,7 +989,7 @@ class BaseAdapter:
                 async with sess.post(f"{base_url}/responses", json=to_wire(payload), headers=headers) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
-                        raise RuntimeError(f"responses upstream {resp.status}: {text[:400]}")
+                        _raise_for_upstream_status("responses upstream", resp.status, text)
                     return await resp.json(content_type=None)
 
         data = await _retry_transient(

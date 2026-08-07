@@ -327,6 +327,39 @@ _RETRY_DELAY_RAMP = 1.5      # delay *= ramp each iteration, capped at max
 _UPSTREAM_TRANSIENT_MAX_ATTEMPTS = 8
 
 
+class UpstreamServerError(RuntimeError):
+    """An upstream HTTP 5xx — the gateway is up but the backend (e.g. an
+    AReaL-MinT sampling server) is intermittently crashing/overloaded.
+
+    Distinct from a plain RuntimeError (raised on 4xx — the server's verdict,
+    retrying won't help): a 5xx is often a transient backend blip that a retry
+    rides out, so ``_is_transient_network_error`` classifies this as transient
+    and ``_retry_transient`` retries it. The 6 per-mode paths raise this on
+    ``>=500`` (and a RuntimeError on 4xx), so the retry loop can tell them
+    apart.
+    """
+
+    def __init__(self, label: str, status: int, detail: str) -> None:
+        super().__init__(f"{label} {status}: {detail}")
+        self.status = status
+        self.label = label
+
+
+def _raise_for_upstream_status(label: str, status: int, detail: str) -> "None":
+    """Raise the right error for an upstream HTTP >=400 status.
+
+    ``>=500`` -> :class:`UpstreamServerError` (transient — the backend is up but
+    intermittently failing/overloaded; the retry loop rides it out). ``4xx`` ->
+    plain ``RuntimeError`` (the server's verdict — retrying a 400/401/404 won't
+    change the outcome). ``label`` (e.g. ``"mint asample"``) prefixes the
+    message so the source is identifiable. Message format ``"{label} {status}: {detail}"``
+    matches the pre-5xx-retry shape so existing test assertions hold.
+    """
+    if status >= 500:
+        raise UpstreamServerError(label, status, detail[:400])
+    raise RuntimeError(f"{label} {status}: {detail[:400]}")
+
+
 def _is_transient_network_error(exc: BaseException) -> bool:
     """True for network-level transient errors worth retrying: a flaky or
     briefly-down upstream node returns these (connection refused / reset /
@@ -338,12 +371,16 @@ def _is_transient_network_error(exc: BaseException) -> bool:
     ServerDisconnectedError, ClientOSError (the [WinError 64] tunnel-drop
     case). asyncio.TimeoutError covers a hung read. OSError is the base of
     ConnectionResetError and the WinError variants that surface before aiohttp
-    wraps them.
+    wraps them. UpstreamServerError covers an HTTP 5xx (gateway up, backend
+    intermittently crashing/overloaded) — the AReaL-MinT flaky-node case.
     """
+    if isinstance(exc, UpstreamServerError):
+        return True
     import aiohttp
     if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
         return True
-    # RuntimeError is raised by the paths on >=400 statuses — NOT transient.
+    # A plain RuntimeError is raised by the paths on 4xx statuses — NOT
+    # transient (the server's verdict; retrying won't change a 400/401/404).
     return False
 
 
@@ -425,6 +462,8 @@ __all__ = [
     "_TINKER_JWT_REFRESH_SECS",
     "_retry_transient",
     "_is_transient_network_error",
+    "UpstreamServerError",
+    "_raise_for_upstream_status",
 ]
 
 

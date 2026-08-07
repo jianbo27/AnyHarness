@@ -23,6 +23,8 @@ os.environ.setdefault("UPSTREAM_MODE", "sglang-slash-generate")
 from anyharness.adapters.upstream.samplingupstream.core import (  # noqa: E402
     _retry_transient,
     _is_transient_network_error,
+    _raise_for_upstream_status,
+    UpstreamServerError,
     _INITIAL_RETRY_DELAY,
     _MAX_RETRY_DELAY,
     _UPSTREAM_TRANSIENT_MAX_ATTEMPTS,
@@ -46,13 +48,48 @@ def test_timeout_and_oserror_are_transient():
 
 
 def test_runtimeerror_is_not_transient():
-    """A >=400 status raises RuntimeError — NOT retried (server's verdict)."""
-    assert not _is_transient_network_error(RuntimeError("upstream 400: bad request"))
+    """A plain RuntimeError (4xx — the server's verdict) is NOT retried."""
+    assert not _is_transient_network_error(RuntimeError("messages upstream 400: bad request"))
 
 
 def test_valueerror_is_not_transient():
     """A non-network programming error propagates immediately, no retry."""
     assert not _is_transient_network_error(ValueError("parse fail"))
+
+
+def test_upstreamservererror_5xx_is_transient():
+    """A 5xx status raises UpstreamServerError — IS retried (backend blip)."""
+    assert _is_transient_network_error(UpstreamServerError("mint asample", 500, "Internal Server Error"))
+    assert _is_transient_network_error(UpstreamServerError("mint asample", 502, "Bad Gateway"))
+    assert _is_transient_network_error(UpstreamServerError("mint asample", 503, "Service Unavailable"))
+    assert _is_transient_network_error(UpstreamServerError("mint asample", 504, "Gateway Timeout"))
+
+
+def test_raise_for_upstream_status_5xx_raises_upstreamservererror():
+    """_raise_for_upstream_status maps >=500 to UpstreamServerError (retried)."""
+    with pytest.raises(UpstreamServerError) as ei:
+        _raise_for_upstream_status("mint asample", 500, "Internal Server Error")
+    assert ei.value.status == 500
+
+
+def test_raise_for_upstream_status_4xx_raises_runtimeerror():
+    """_raise_for_upstream_status maps 4xx to plain RuntimeError (NOT retried)."""
+    with pytest.raises(RuntimeError) as ei:
+        _raise_for_upstream_status("messages", 400, "bad request")
+    assert not isinstance(ei.value, UpstreamServerError)
+    assert "400" in str(ei.value)
+
+
+def test_raise_for_upstream_status_truncates_detail():
+    """A huge upstream body is truncated to 400 chars in the message (both
+    branches) so a multi-MB error page doesn't bloat the log / exception."""
+    big = "x" * 5000
+    with pytest.raises(UpstreamServerError) as ei5:
+        _raise_for_upstream_status("mint asample", 500, big)
+    with pytest.raises(RuntimeError) as ei4:
+        _raise_for_upstream_status("mint asample", 400, big)
+    assert str(ei5.value).count("x") == 400
+    assert str(ei4.value).count("x") == 400
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +115,28 @@ def test_retries_then_succeeds():
         calls["n"] += 1
         if calls["n"] < 3:
             raise aiohttp.ClientError("node down")
+        return "ok"
+
+    class _A:
+        log_prefix = "test"
+        class _L:
+            def warning(self, *a, **k): pass
+        logger = _L()
+
+    out = asyncio.run(_retry_transient(fn, label="t", adapter=_A(), session_id="s"))
+    assert out == "ok"
+    assert calls["n"] == 3
+
+
+def test_retries_5xx_then_succeeds():
+    """A 5xx (UpstreamServerError — the MinT intermittent-500 case) is retried
+    like a network error, not treated as a server verdict."""
+    calls = {"n": 0}
+
+    async def fn():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise UpstreamServerError("mint asample", 500, "Internal Server Error")  # mint asample 500
         return "ok"
 
     class _A:

@@ -39,6 +39,7 @@ from anyharness.adapters.upstream.samplingupstream.core import (
     _MAX_RETRY_DELAY,
     _RETRY_DELAY_RAMP,
     _retry_transient,
+    _raise_for_upstream_status,
 )
 
 if TYPE_CHECKING:
@@ -98,13 +99,13 @@ async def _mint_get_session(
         "tags": [], "user_metadata": {}, "sdk_version": _TINKER_SDK_VERSION,
         "project_id": None, "type": "create_session"}, headers=hdr) as r:
         if r.status >= 400:
-            raise RuntimeError(f"mint create_session {r.status}: {(await r.text())[:300]}")
+            _raise_for_upstream_status("mint create_session", r.status, await r.text())
         session_id = (await r.json(content_type=None))["session_id"]
     # 2. create_sampling_session -> sampling_session_id (base_model loads the LoRA)
     css_body = _build_sampling_session_body(session_id, cfg_state)
     async with sess.post(f"{base}/api/v1/create_sampling_session", json=css_body, headers=hdr) as r:
         if r.status >= 400:
-            raise RuntimeError(f"mint create_sampling_session {r.status}: {(await r.text())[:300]}")
+            _raise_for_upstream_status("mint create_sampling_session", r.status, await r.text())
         ssid = (await r.json(content_type=None))["sampling_session_id"]
     sid_state["sampling_session_id"] = ssid
     return ssid
@@ -180,7 +181,7 @@ async def call_mint_sample(
                     logger.warning(
                         "[%s] sid=%s mint asample %d: %.200s", adapter.log_prefix, session_id, r.status, text
                     )
-                    raise RuntimeError(f"mint asample {r.status}: {text[:400]}")
+                    _raise_for_upstream_status("mint asample", r.status, text)
                 submit = await r.json(content_type=None)
             request_id = submit.get("request_id")
             if not request_id:
@@ -244,7 +245,7 @@ async def _mint_retrieve_future(
                 continue
             if r.status >= 400:
                 text = await r.text()
-                raise RuntimeError(f"mint retrieve_future {r.status}: {text[:400]}")
+                _raise_for_upstream_status("mint retrieve_future", r.status, text)
         if data.get("sequences"):
             return data
         if waited >= poll_timeout:

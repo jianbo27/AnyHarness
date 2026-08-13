@@ -92,3 +92,52 @@ def test_empty_root_yields_nothing():
     root = MessageNode()  # dummy root, no children
     assert list(iter_leaf_chains(root, policy="all")) == []
     assert list(iter_leaf_chains(root, policy="first")) == []
+
+
+def _build_deep_chain(depth):
+    """A linear chain `depth` nodes deep — the shape a real agent session has."""
+    root = MessageNode()
+    node = root
+    for i in range(depth):
+        role = "user" if i % 2 == 0 else "assistant"
+        node = node.add_child(MessageNode(role=role, message={"r": f"m{i}"}))
+    return root
+
+
+def test_deep_linear_chain_does_not_exhaust_the_stack():
+    """A long session must not take the whole dump down with a RecursionError.
+
+    ``MessageNode.leaves()`` recursed once per node, and an agent trajectory is a
+    near-linear chain — one mount plus one turn per step — so a session of roughly
+    330 turns exceeded the default 1000-frame limit. It did so inside the shutdown
+    dump path, which meant the run wrote no trajectory files at all: observed on a
+    667-turn session as "RecursionError: maximum recursion depth exceeded ...
+    [Previous line repeated 983 more times]", leaving only the streaming tree.
+    """
+    depth = sys.getrecursionlimit() * 3
+    root = _build_deep_chain(depth)
+
+    chains = list(iter_leaf_chains(root, policy="all"))
+
+    assert len(chains) == 1                              # linear: exactly one leaf
+    assert len(chains[0]) == depth                       # root excluded, rest present
+    assert chains[0][-1].message["r"] == f"m{depth - 1}"  # walked to the very end
+
+
+def test_leaf_order_holds_across_more_than_two_branches():
+    """Left-to-right leaf order is part of the contract, so pin it beyond one fork.
+
+    ``policy="first"`` means *leftmost* leaf, which an iterative walk only preserves
+    if it visits children in order. Two branches can pass by luck; four cannot.
+    """
+    root = MessageNode()
+    trunk = root.add_child(MessageNode(role="user", message={"r": "u1"}))
+    for name in ("a", "b", "c", "d"):
+        branch = trunk.add_child(MessageNode(role="user", message={"r": f"u2{name}"}))
+        branch.add_child(MessageNode(role="assistant", message={"r": f"a2{name}"}))
+
+    every = list(iter_leaf_chains(root, policy="all"))
+    assert [c[-1].message["r"] for c in every] == ["a2a", "a2b", "a2c", "a2d"]
+
+    first = list(iter_leaf_chains(root, policy="first"))
+    assert [c[-1].message["r"] for c in first] == ["a2a"]

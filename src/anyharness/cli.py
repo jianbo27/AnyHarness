@@ -46,6 +46,7 @@ import logging
 import os
 import secrets
 import shlex
+import signal
 import sys
 import threading
 from typing import Any
@@ -346,6 +347,41 @@ def build_harness(cfg: Config):
     return ClaudeCodeHarness()
 
 
+async def serve_until_stopped(budget_sec: int) -> bool:
+    """Wait for the time budget, or for SIGINT/SIGTERM, whichever comes first.
+
+    Returns True when a signal ended the wait, False when the budget expired.
+
+    Forward mode does its final dump after this returns, so whatever ends the wait
+    decides whether a capture is kept. ``asyncio.sleep`` under ``except
+    KeyboardInterrupt`` does not work here: the signal is not delivered into the
+    awaiting coroutine, so the handler never runs, and SIGTERM -- what a process
+    manager or ``kill`` sends -- is not covered by that exception at all. Either
+    signal therefore killed the process with only the streaming tree on disk, losing
+    trajectories.jsonl and the SFT files for the whole run.
+    """
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[Any] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (AttributeError, NotImplementedError, RuntimeError):
+            # add_signal_handler is not available on every platform/loop (Windows
+            # most notably). Falling back to a plain budget wait keeps the previous
+            # behaviour there rather than failing to start.
+            continue
+        installed.append(sig)
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=budget_sec)
+        return True
+    except asyncio.TimeoutError:
+        return False
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+
+
 async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
     """One end-to-end rollout: adapter up -> harness -> finish -> samples.
 
@@ -375,17 +411,15 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
         if harness is None:
             # Forward-only mode: no harness CLI. The adapter serves /v1/messages
             # (and /v1/chat/completions, /v1/responses) to any HTTP client.
-            # Block until the time budget expires or SIGINT. Incremental dump is
-            # auto-on (the adapter writes trajectories.jsonl after each turn).
+            # Block until the time budget expires or a stop signal arrives.
+            # Incremental dump is auto-on (the streaming tree is written per turn).
             logger.info(
                 "[%s] forward mode: adapter serving at %s, sid=%s, "
                 "waiting for HTTP clients (budget=%ds)",
                 "anyharness", server.url, session_id, cfg.time_budget_sec,
             )
-            try:
-                await asyncio.sleep(cfg.time_budget_sec)
-            except KeyboardInterrupt:
-                logger.info("forward mode: interrupted, dumping final trajectory")
+            if await serve_until_stopped(cfg.time_budget_sec):
+                logger.info("forward mode: signal received, dumping final trajectory")
         else:
             from anyharness.harness.base import RunConfig
             rc = RunConfig(

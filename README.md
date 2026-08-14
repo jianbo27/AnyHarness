@@ -199,6 +199,7 @@ are **not recognized** — see the migration table below).
 | `ANYHARNES_STREAM_DIR` | — | streaming tree-storage dir (per-session `.stream.jsonl`); crash-safe replay/resume |
 | `MODEL_PATH` | — | HF tokenizer path (required in sglang/mint/tinker; optional elsewhere) |
 | `ADAPTER_PORT` | `18080` | port the adapter listens on |
+| `ADAPTER_HOST` | `127.0.0.1` | interface the adapter binds. Loopback by default; set `0.0.0.0` when the agent runs in a container or on another host and has to dial in. The adapter forwards your upstream credential, so only widen this on a network you trust |
 | `CLAUDE_MODEL` | `slime-actor` | model name advertised to the CLI |
 | `PROMPT` | — | the task prompt (required) |
 | `OUTPUT_DIR` | `./trajectories` | where samples are written |

@@ -5,7 +5,7 @@ a single process:
 
 1. Load config from env (MODEL_PATH, upstream URL + mode, ports, prompt, output).
 2. Build the :class:`MetaAdapter` (the other agent's vendored module).
-3. Serve its aiohttp ``.app`` on ``ADAPTER_PORT`` in a background thread via
+3. Serve its aiohttp ``.app`` on ``ADAPTER_HOST``:``ADAPTER_PORT`` in a background thread via
    :class:`aiohttp.web.AppRunner` (so the harness can talk to it from the main
    thread).
 4. ``open_session`` -> run the :class:`ClaudeCodeHarness` -> ``finish_session``
@@ -93,6 +93,11 @@ class Config:
 
         self.model_path = os.environ.get("MODEL_PATH") or None
         self.adapter_port = int(os.environ.get("ADAPTER_PORT", "18080"))
+        # Interface to bind. Loopback by default: the adapter forwards a
+        # credential to the upstream, so it must not become reachable off-box
+        # unless that is asked for. Set 0.0.0.0 when the agent runs somewhere
+        # else -- a container, another host -- and has to dial in.
+        self.adapter_host = os.environ.get("ADAPTER_HOST", "127.0.0.1").strip() or "127.0.0.1"
         self.claude_model = os.environ.get("CLAUDE_MODEL", "slime-actor")
         # which harness drives the agent CLI: "claude" (default), "pi", "codex",
         # "opencode", or "forward" (no harness — adapter serves any HTTP client).
@@ -225,7 +230,19 @@ class AdapterServer:
 
     @property
     def url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        """A URL a client on this machine can actually dial.
+
+        A wildcard bind is an interface selector, not an address, so 0.0.0.0 and ::
+        are advertised as loopback rather than echoed back -- the local harness has
+        to be handed something connectable. Remote clients need the host's routable
+        address, which this process has no reliable way to know.
+        """
+        host = self.host
+        if host in ("0.0.0.0", "::", "*", ""):
+            host = "127.0.0.1"
+        elif ":" in host and not host.startswith("["):
+            host = f"[{host}]"  # bare IPv6 literal
+        return f"http://{host}:{self.port}"
 
     def start(self, timeout: float = 30.0) -> None:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -395,7 +412,7 @@ async def run_once(cfg: Config, *, session_id: str | None = None) -> list:
     tokenizer = load_tokenizer(cfg)
     adapter = build_adapter(cfg, tokenizer)
 
-    server = AdapterServer(adapter, cfg.adapter_port)
+    server = AdapterServer(adapter, cfg.adapter_port, cfg.adapter_host)
     server.start()
     logger.info("adapter serving at %s", server.url)
 

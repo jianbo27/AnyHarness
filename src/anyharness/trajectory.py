@@ -233,11 +233,18 @@ class MessageNode:
         return chain
 
     def leaves(self) -> Iterator[MessageNode]:
-        if not self.children:
-            yield self
-            return
-        for c in self.children:
-            yield from c.leaves()
+        # Iterative on purpose. An agent trajectory is a near-linear chain -- one
+        # mount plus one turn per step -- so recursing once per node hit Python's
+        # 1000-frame limit at ~330 turns and took the whole dump down with it
+        # (RecursionError inside the shutdown path, so nothing was written at all).
+        # Children are pushed reversed to keep the original left-to-right order.
+        stack: list[MessageNode] = [self]
+        while stack:
+            node = stack.pop()
+            if not node.children:
+                yield node
+                continue
+            stack.extend(reversed(node.children))
 
 
 # ===========================================================================
